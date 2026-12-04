@@ -135,6 +135,14 @@ The default terminal font is **Menlo at 13pt**. macOS supports ordered text and 
 
 On both platforms, click a tab to activate it, its close button to close it, or `+` to open a new tab. Right-click `+` to choose a launcher or SSH host. The menu reads concrete `Host` aliases from the top-level `~/.ssh/config` each time it opens; wildcard/negated patterns and `Include` files are not listed. Double-click a URL to open it or another word to select it. Hold `Shift` to select text or scroll locally when a terminal application has enabled mouse reporting.
 
+### Agent automation
+
+Use the native [agent CLI](docs/agent-cli.md) to discover tabs/panes, read terminal
+text and send input. [Lifecycle hooks](docs/agent-hooks.md) expose agent state and
+an NDJSON event stream for Claude Code, Codex, Gemini CLI, Antigravity CLI, Pi,
+OhMyPi and OpenCode. The [agent skill](.agents/skills/mostty/SKILL.md) describes
+target selection, command submission, status semantics and limits.
+
 ### License
 
 Mostty's own code is licensed under the GNU General Public License, version 3 only

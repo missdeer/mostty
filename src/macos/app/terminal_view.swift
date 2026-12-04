@@ -207,6 +207,7 @@ final class MosttyTerminalView: NSView, NSTextInputClient {
     }
 #endif
     var launcher: TerminalLauncher?
+    var automationID = ""
     var hasStartedSession: Bool { tab != nil }
     func resourceData(id: String) -> String {
         guard let tab = tab else { return "{}" }
@@ -392,9 +393,9 @@ final class MosttyTerminalView: NSView, NSTextInputClient {
         let (pw, ph) = pixelSize()
         let created: OpaquePointer?
         if let launcher = launcher {
-            created = mostty_tab_create_with_launcher(pw, ph, Float(scale), launcher.command, launcher.directory)
+            created = mostty_tab_create_for_pane(pw, ph, Float(scale), launcher.command, launcher.directory, automationID)
         } else {
-            created = mostty_tab_create(pw, ph, Float(scale))
+            created = mostty_tab_create_for_pane(pw, ph, Float(scale), nil, nil, automationID)
         }
         guard let t = created else { return }
         tab = t
@@ -439,6 +440,8 @@ final class MosttyTerminalView: NSView, NSTextInputClient {
     }
 
     func shutdown() {
+        let identity = Array(automationID.utf8)
+        if !identity.isEmpty { mostty_agent_remove(identity, identity.count) }
         closed = true
         cacheTrimGeneration &+= 1
         cacheTrimWork?.cancel(); cacheTrimWork = nil
@@ -706,6 +709,40 @@ final class MosttyTerminalView: NSView, NSTextInputClient {
     }
 
     var atPrompt: Bool { tab.map { mostty_tab_at_prompt($0) } ?? false }
+
+    func agentRead(lines: Int) -> String {
+        var probe: UInt8 = 0
+        let size = mostty_tab_viewport_text(tab, &probe, 0)
+        var bytes = [UInt8](repeating: 0, count: max(1, size))
+        let count = mostty_tab_viewport_text(tab, &bytes, bytes.count)
+        let text = String(decoding: bytes.prefix(count), as: UTF8.self)
+        var rows = text.components(separatedBy: "\n")
+        while rows.last == "" { rows.removeLast() }
+        return rows.suffix(lines).joined(separator: "\n")
+    }
+
+    func agentRun(_ text: String) -> Bool {
+        guard let tab = tab, hasActiveSession else { return false }
+        let source = Array(text.utf8)
+        var bytes = [UInt8](repeating: 0, count: source.count + 13)
+        let count = mostty_encode_paste(source, source.count, mostty_tab_bracketed_paste(tab), true, &bytes, bytes.count - 1)
+        guard count > 0 || source.isEmpty else { return false }
+        bytes[count] = 13
+        return bytes.withUnsafeBufferPointer { mostty_tab_input(tab, $0.baseAddress, count + 1) }
+    }
+
+    func agentKey(_ name: String) -> Bool {
+        if name == "shift+tab" { return inputText("\u{1b}[Z") }
+        let chars = Array(name.utf8)
+        if name.hasPrefix("ctrl+"), chars.count == 6, (97...122).contains(chars[5]) {
+            return inputText(String(UnicodeScalar(chars[5] - 96)))
+        }
+        let names = ["up", "down", "right", "left", "home", "end", "page_up", "page_down", "insert", "delete", "enter", "tab", "backspace", "escape", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"]
+        guard let key = names.firstIndex(of: name == "esc" ? "escape" : name), let tab = tab else { return false }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        let count = mostty_encode_key(UInt32(key), 0, mostty_tab_app_cursor_keys(tab), &bytes, bytes.count)
+        return inputText(String(decoding: bytes.prefix(count), as: UTF8.self))
+    }
 
     func inputText(_ text: String) -> Bool {
         guard let tab = tab, hasActiveSession else { return false }

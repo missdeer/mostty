@@ -6,7 +6,16 @@ final class PaneItem: Identifiable {
     var title = "Terminal"
     let view = MosttyTerminalView(frame: .zero)
 
-    init(id: UInt32) { self.id = id }
+    init(id: UInt32) {
+        self.id = id
+        view.automationID = automationID
+        let bytes = Array(automationID.utf8)
+        precondition(mostty_agent_register(bytes, bytes.count))
+    }
+    deinit {
+        let bytes = Array(automationID.utf8)
+        mostty_agent_remove(bytes, bytes.count)
+    }
 }
 
 final class TabItem: Identifiable {

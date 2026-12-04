@@ -50,6 +50,19 @@ struct AutomationTests {
         expect(waitUntil { FileManager.default.fileExists(atPath: shellReady.path) },
                "the shell line editor is ready before automated input")
         let first = model.selectedTab!.activePane!
+        let stateRequest = Array("{\"action\":\"list\"}".utf8)
+        var stateBuffer = [UInt8](repeating: 0, count: 65536)
+        let stateCount = mostty_agent_request(stateRequest, stateRequest.count, &stateBuffer, stateBuffer.count)
+        let initialAgents = try JSONSerialization.jsonObject(with: Data(stateBuffer.prefix(stateCount))) as! [String: Any]
+        expect((initialAgents["items"] as! [[String: Any]]).contains { $0["id"] as? String == first.automationID && $0["state"] as? String == "unknown" },
+               "new panes register unknown hook state before the first event")
+        let identityOutput = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("tmp/automation-pane-id-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: identityOutput) }
+        try TerminalAutomation.input("printf '%s' \"$MOSTTY_PANE_ID\" > '\(identityOutput.path)'\r", to: first.automationID)
+        expect(waitUntil { (try? String(contentsOf: identityOutput, encoding: .utf8)) == first.automationID },
+               "the child inherits its pane identity without changing the application environment")
+        expect(waitUntil { first.view.atPrompt }, "the identity probe returns to the prompt before further input")
         try TerminalAutomation.input("cd /usr\r", to: first.automationID)
         expect(waitUntil { first.view.workingDirectory == "/usr" && first.view.atPrompt },
                "OSC 7 reaches the host after an interactive cd")
@@ -184,6 +197,38 @@ struct AutomationTests {
         expect(waitUntil { intentFinished }, "App Intent handlers complete on the main actor")
         expect(waitUntil { (try? String(contentsOf: output, encoding: .utf8)) == "intent-ok" },
                "Input Text intent reaches the shell and executes the requested bytes")
+
+        func agent(_ request: [String: Any]) throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: request)
+            let response = try TerminalAutomation.agentRequest(String(decoding: data, as: UTF8.self))
+            return try JSONSerialization.jsonObject(with: Data(response.utf8)) as! [String: Any]
+        }
+        let discovered = try agent(["action": "list"])["terminals"] as! [[String: Any]]
+        let report: [String: Any] = ["action": "agent", "agent": ["action": "report", "id": oldID,
+            "report": ["name": "codex", "session": "mac-test", "sequence": 1, "state": "waiting", "start": true]]]
+        let reported = try agent(report)
+        expect((reported["items"] as? [[String: Any]])?.first?["state"] as? String == "waiting",
+               "AppleScript automation and the native CLI share the agent state store")
+        expect(discovered.count == TerminalAutomation.terminals.count && discovered.allSatisfy { $0["tab_id"] is String },
+               "agent discovery includes all panes and their stable tab identities")
+        let appleAgent = try script("agent request \"{\\\"action\\\":\\\"list\\\"}\"").stringValue ?? ""
+        expect((try JSONSerialization.jsonObject(with: Data(appleAgent.utf8)) as? [String: Any])?["ok"] as? Bool == true,
+               "the published AppleScript agent command returns JSON")
+        try TerminalAutomation.focus(inherited.automationID)
+        _ = try agent(["action": "run", "id": oldID, "text": "printf 'agent-%s\\n' '中文😀'"])
+        expect(waitUntil { first.view.agentRead(lines: 80).components(separatedBy: "\n").contains("agent-中文😀") },
+               "agent run submits Unicode input to a hidden pane")
+        let snapshot = try agent(["action": "read", "id": oldID, "lines": 2])["text"] as! String
+        expect(snapshot.components(separatedBy: "\n").count <= 2 && model.selectedTab?.activePane === inherited,
+               "agent read honors the line limit without changing focus")
+        let invalidRequests: [[String: Any]] = [["action": "input", "text": "wrong"],
+                                              ["action": "input", "id": "stale", "text": "wrong"],
+                                              ["action": "read", "id": oldID, "lines": 0],
+                                              ["action": "keys", "id": oldID, "text": "oops"]]
+        for request in invalidRequests {
+            do { _ = try agent(request); expect(false, "invalid agent requests must fail") }
+            catch { expect(true, "invalid agent requests fail without falling back to the focused pane") }
+        }
 
         if mostty_config_confirm_close() {
             do {

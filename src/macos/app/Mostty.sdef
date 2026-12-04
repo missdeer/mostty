@@ -2,6 +2,11 @@
 <!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
 <dictionary title="Mostty Terminology">
   <suite name="Mostty Suite" code="Msty" description="Control Mostty tabs and terminal panes.">
+    <command name="agent request" code="MstyMagt" description="Execute a JSON agent request and return JSON.">
+      <cocoa class="MosttyScriptCommand"/>
+      <direct-parameter type="text"/>
+      <result type="text"/>
+    </command>
     <class name="application" code="capp" description="The Mostty application.">
       <cocoa class="NSApplication"/>
       <property name="name" code="pnam" type="text" access="r"/>

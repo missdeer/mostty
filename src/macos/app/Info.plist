@@ -10,6 +10,8 @@
     <string>com.dfordsoft.mostty.terminal</string>
     <key>CFBundleExecutable</key>
     <string>Mostty</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Mostty uses Automation to let its command-line interface read and send input to the terminal panes you select.</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

@@ -6,6 +6,16 @@
 #include <stdbool.h>
 
 typedef struct MosttyTab MosttyTab;
+MosttyTab * _Nullable mostty_tab_create_for_pane(uint32_t width, uint32_t height, float scale,
+                                               const char * _Nullable command, const char * _Nullable directory,
+                                               const char *id);
+/* Agent state: all calls run on the main thread. Request executes once. */
+bool mostty_agent_register(const uint8_t *ptr, size_t len);
+void mostty_agent_remove(const uint8_t *ptr, size_t len);
+size_t mostty_agent_request(const uint8_t *ptr, size_t len, uint8_t *buf, size_t cap);
+size_t mostty_agent_cli_parse(const uint8_t *ptr, size_t len, uint8_t *buf, size_t cap);
+size_t mostty_agent_hook_request(const uint8_t *name, size_t name_len, const uint8_t *pane, size_t pane_len,
+                                const uint8_t *ptr, size_t len, uint8_t *buf, size_t cap);
 
 /* UI-thread-only layout handle. Pane IDs are nonzero and never reused.
    Geometry is in host units; macOS uses points with a top-left origin.
@@ -121,6 +131,8 @@ bool mostty_tab_at_bottom(MosttyTab *tab);
 
 /* cap == 0 queries the required size; an undersized buffer returns zero. */
 size_t mostty_tab_selection_text(MosttyTab *tab, uint8_t *buf, size_t cap);
+/* Main-thread snapshot; cap == 0 queries size, undersized buffers return zero. */
+size_t mostty_tab_viewport_text(MosttyTab *tab, uint8_t *buf, size_t cap);
 bool mostty_tab_select_word(MosttyTab *tab, uint32_t col, uint32_t row);
 bool mostty_tab_hover_url(MosttyTab *tab, bool active, uint32_t col, uint32_t row);
 /* Re-detects at the click position; returns zero if absent or the buffer is too small. */

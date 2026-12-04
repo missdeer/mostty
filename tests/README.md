@@ -69,3 +69,11 @@ paste must also be observed on the dedicated platforms.
 
 `tools/rdp-h264-policy.ps1` is an administrator policy utility, **not a test**.
 It is intentionally absent from all test runners and must not be executed by CI.
+
+Agent automation: `tools/agent-cli-test.ps1` starts isolated Windows instances and
+checks pane identity, read/write routing, lifecycle payloads, ordering, replay and
+pane removal. `tools/agent-hook-config-test.ps1` checks generated hook schemas for
+four command-hook agents on both platforms. Shared hook/state unit tests are in
+`src/agent_cli.zig` and `src/agent_state.zig`. macOS automation coverage runs with
+`zig build test-macos-automation`. Vendor extension runtime compatibility still
+requires an actual matching agent release; synthetic hook tests do not prove it.

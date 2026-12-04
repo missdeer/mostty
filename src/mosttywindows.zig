@@ -52,12 +52,15 @@ fn mainWithShowCommand(startup_show_cmd: win32.SHOW_WINDOW_CMD) !void {
     };
     var args = try process_args.iterateAllocator(global.gpa.allocator());
     defer args.deinit();
-    var cmdline = try Cmdline.parse(&args);
+    var cmdline = Cmdline.parse(&args) catch |err| {
+        std.log.defaultLog(.err, .default, "command line: {t}; use --help", .{err});
+        std.process.exit(2);
+    };
     cli_logging = cmdline.validate_config or cmdline.control;
     if (cmdline.control) {
-        @import("win32/automation.zig").runClient(global.gpa.allocator(), cmdline.target_process) catch |err| {
+        @import("win32/automation.zig").runClient(global.gpa.allocator(), cmdline.target_process, cmdline.agent) catch |err| {
             std.log.err("control: {t}", .{err});
-            std.process.exit(2);
+            std.process.exit(if (cmdline.agent != null and cmdline.agent.?.hook != null) 1 else 2);
         };
         return;
     }

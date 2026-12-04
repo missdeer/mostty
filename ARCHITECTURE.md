@@ -1193,6 +1193,27 @@ sender returns. IDs combine the process, an instance token and the monotonic pan
 ID. Close is posted through the existing lifecycle handlers, and nested control
 requests are rejected during model operations and modal close confirmation.
 
+The native `tab list` and `pane list/get/read/send-text/send-keys/run` agent CLI
+reuses these host automation paths. `agent_cli.zig` parses the Windows grammar;
+the Windows client derives the target process from explicit pane IDs. The macOS
+CLI passes JSON as an argv value to `osascript`, using the `agent request` command
+in `Mostty.sdef`; `TerminalAutomation.agentRequest` resolves the model on the main
+thread. Both expose tab ownership, viewport text snapshots and literal input.
+`run` uses the shared paste encoder and enqueues paste plus Enter together.
+The macOS viewport C ABI copies text into caller-owned memory on the main thread.
+See `.agents/skills/mostty/SKILL.md` for the command contract and operating limits.
+
+`agent_state.zig` owns one hook status per registered pane and a 64-change replay
+journal, accessed only on the UI thread on both hosts. Child launch environments
+receive `MOSTTY_PANE_ID`; macOS passes the host UUID through an explicit creation
+ABI. Pane teardown unregisters status and records removal. Native `agent hook`
+maps vendor events without retaining prompt/tool content; `agent report` enforces
+session ownership and increasing sequence numbers. `agent list/watch` expose state
+and journal events; watch polls every 250 ms, pages at 16 events, and fails on a
+replay gap. The macOS CLI uses the same Zig parser, event mapper and state store
+through C ABI functions. Packaged hook adapters and deployment instructions live
+in `resources/mostty/` and are installed by the existing resource packaging step.
+
 
 ### 9.1 PTY → screen → frame
 
