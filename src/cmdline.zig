@@ -10,6 +10,7 @@ validate_config: bool = false,
 config_file: ?[]const u8 = null,
 control: bool = false,
 target_process: ?u32 = null,
+agent: ?@import("agent_cli.zig").Command = null,
 
 pub const RendererSelection = union(enum) {
     from_config,
@@ -37,13 +38,18 @@ pub fn usage() !void {
         \\  --target-process <pid>    Target process for +control (required if multiple)
         \\
     );
+    try std.Io.File.stderr().writeStreamingAll(std.Io.Threaded.global_single_threaded.io(), @import("agent_cli.zig").help);
 }
 
 pub fn parse(args: *std.process.Args.Iterator) !Cmdline {
     var result: Cmdline = .{};
     _ = args.next(); // skip program name
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--ttf")) {
+        if (std.mem.eql(u8, arg, "tab") or std.mem.eql(u8, arg, "pane") or std.mem.eql(u8, arg, "agent")) {
+            result.agent = try @import("agent_cli.zig").parse(arg, args);
+            if (result.control) return error.ConflictingActions;
+            result.control = true;
+        } else if (std.mem.eql(u8, arg, "--ttf")) {
             result.font_path = args.next() orelse errExit("--ttf requires a path argument", .{});
         } else if (std.mem.eql(u8, arg, "--font-size")) {
             const size_str = args.next() orelse errExit("--font-size requires an argument", .{});

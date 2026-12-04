@@ -16,16 +16,18 @@ const limit = 64 * 1024;
 var busy = false;
 var instance: u64 = 0;
 
-const Request = struct {
-    action: enum { list, get, new_tab, focus, split, input, close, resources },
-    id: ?[]const u8 = null,
-    direction: enum { right, down } = .right,
-    text: []const u8 = "",
-    directory: []const u8 = "",
-    command: ?[]const u8 = null,
-};
+pub fn paneId(a: std.mem.Allocator, id: u32) ![]const u8 {
+    if (instance == 0) instance = win32.GetTickCount64();
+    return std.fmt.allocPrint(a, "{d}:{d}:{d}", .{ win32.GetCurrentProcessId(), instance, id });
+}
+
+const cli = @import("../agent_cli.zig");
+const Request = cli.Request;
 const Detail = struct {
     id: []const u8,
+    tab_id: []const u8,
+    tab_active: bool,
+    tab_title: []const u8,
     title: []const u8,
     directory: ?[]const u8,
     at_prompt: bool,
@@ -37,11 +39,16 @@ const Response = struct {
     terminal: ?Detail = null,
     terminals: []const Detail = &.{},
     resources: ?memory.Snapshot = null,
+    text: ?[]const u8 = null,
+    agent: ?cli.agents.Response = null,
 };
 
 fn detail(a: std.mem.Allocator, window: *state.Window, pane: *state.Pane) !Detail {
     return .{
-        .id = try std.fmt.allocPrint(a, "{d}:{d}:{d}", .{ win32.GetCurrentProcessId(), instance, pane.id }),
+        .id = try paneId(a, pane.id),
+        .tab_id = try std.fmt.allocPrint(a, "{d}:{d}:t{d}", .{ win32.GetCurrentProcessId(), instance, pane.tab.id }),
+        .tab_active = window.tabs.items.len > 0 and window.activeTab() == pane.tab,
+        .tab_title = pane.tab.active().title_buf[0..pane.tab.active().title_len],
         .title = pane.title_buf[0..pane.title_len],
         .directory = if (pane.term.getPwd()) |pwd| try integration.localDirectory(a, pwd) else null,
         .at_prompt = pane.term.cursorIsAtPrompt(),
@@ -67,6 +74,7 @@ fn resolve(window: *state.Window, id: ?[]const u8) !*state.Pane {
 }
 
 fn execute(a: std.mem.Allocator, window: *state.Window, request: Request) !Response {
+    if (request.action == .agent) return .{ .agent = try cli.agents.store.execute(a, request.agent orelse return error.InvalidRequest) };
     if (request.action == .resources) return .{ .resources = try memory.capture(a, window, &global.renderer, &global.config) };
     if (request.action == .list) {
         var list: std.ArrayList(Detail) = .empty;
@@ -102,6 +110,35 @@ fn execute(a: std.mem.Allocator, window: *state.Window, request: Request) !Respo
     var pane = try resolve(window, request.id);
     switch (request.action) {
         .get => {},
+        .read => {
+            if (request.lines == 0) return error.InvalidLineCount;
+            const text = try pane.term.plainString(a);
+            var end = text.len;
+            while (end > 0 and text[end - 1] == '\n') end -= 1;
+            var start = end;
+            var lines: usize = 1;
+            while (start > 0) {
+                if (text[start - 1] == '\n') {
+                    if (lines == request.lines) break;
+                    lines += 1;
+                }
+                start -= 1;
+            }
+            return .{ .terminal = try detail(a, window, pane), .text = text[start..end] };
+        },
+        .run, .keys => {
+            const pty = pane.child_process.pty orelse return error.TerminalClosed;
+            var encoded: std.Io.Writer.Allocating = .init(a);
+            defer encoded.deinit();
+            if (request.action == .run) {
+                try @import("../terminal/paste.zig").writeUtf8(&encoded.writer, request.text, pane.term.modes.get(.bracketed_paste), true);
+                try encoded.writer.writeByte('\r');
+            } else {
+                var buffer: [16]u8 = undefined;
+                try encoded.writer.writeAll(try cli.keyBytes(request.text, pane.term.modes.get(.cursor_keys), &buffer));
+            }
+            try pty.writeFlushAll(encoded.written());
+        },
         .focus, .split => {
             const idx = window.findTabIndexById(pane.tab.id) orelse return error.InvalidTerminal;
             tabs.switchToTab(window, idx);
@@ -170,19 +207,64 @@ fn clientProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) ca
     return win32.DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-pub fn runClient(a: std.mem.Allocator, pid: ?u32) !void {
+pub fn runClient(a: std.mem.Allocator, pid: ?u32, command: ?cli.Command) !void {
+    var current = command;
+    var target = pid;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    if (current) |*c| if (c.hook) |name| {
+        const hook_allocator = arena.allocator();
+        const env: std.process.Environ = .{ .block = .global };
+        const pane = env.getAlloc(hook_allocator, "MOSTTY_PANE_ID") catch |err| switch (err) {
+            error.EnvironmentVariableMissing => return,
+            else => return err,
+        };
+        if (pane.len == 0) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const sequence: u64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).toNanoseconds(), 1000));
+        var buffer: [4096]u8 = undefined;
+        var reader = std.Io.File.stdin().readerStreaming(io, &buffer);
+        const input = try reader.interface.allocRemaining(hook_allocator, .limited(limit));
+        c.request = (try cli.hookRequest(hook_allocator, name, pane, input, sequence)) orelse return;
+    };
+    while (true) {
+        const revision = try clientOnce(a, target, current);
+        if (current == null or !current.?.watch) return;
+        if (target == null) {
+            var owner: u32 = 0;
+            _ = win32.GetWindowThreadProcessId(client_target.?, &owner);
+            target = owner;
+        }
+        current.?.request.agent.?.action = .events;
+        current.?.request.agent.?.since = revision;
+        try std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(250), .awake);
+    }
+}
+
+fn clientOnce(a: std.mem.Allocator, pid: ?u32, command: ?cli.Command) !u64 {
+    client_target = null;
+    client_len = 0;
     const io = std.Io.Threaded.global_single_threaded.io();
     var buffer: [4096]u8 = undefined;
     var reader = std.Io.File.stdin().readerStreaming(io, &buffer);
-    const request = try reader.interface.allocRemaining(a, .limited(limit));
+    const request = if (command) |c| try std.json.Stringify.valueAlloc(a, c.request, .{}) else try reader.interface.allocRemaining(a, .limited(limit));
     defer a.free(request);
-    if (request.len == 0) return error.InvalidRequest;
+    if (request.len == 0 or request.len > limit) return error.InvalidRequest;
+    var target_pid = pid;
+    if (command) |c| {
+        if (c.request.id) |id| {
+            const colon = std.mem.indexOfScalar(u8, id, ':') orelse return error.InvalidTerminal;
+            const owner = try std.fmt.parseInt(u32, id[0..colon], 10);
+            if (pid != null and pid.? != owner) return error.TargetProcessMismatch;
+            target_pid = owner;
+        }
+    }
     var after: ?win32.HWND = null;
     while (win32.FindWindowExW(null, after, win32.L("MosttyWindow"), null)) |hwnd| {
         after = hwnd;
         var owner: u32 = 0;
         _ = win32.GetWindowThreadProcessId(hwnd, &owner);
-        if (pid == null or pid.? == owner) {
+        if (target_pid == null or target_pid.? == owner) {
             if (client_target != null) return error.MultipleWindowsSpecifyTargetProcess;
             client_target = hwnd;
         }
@@ -202,10 +284,71 @@ pub fn runClient(a: std.mem.Allocator, pid: ?u32) !void {
     var accepted: usize = 0;
     // The default flags allow the synchronous reply to reach clientProc while waiting.
     if (win32.SendMessageTimeoutW(target, win32.WM_COPYDATA, @intFromPtr(receiver), @intCast(@intFromPtr(&data)), .{}, 120000, &accepted) == 0 or accepted == 0 or client_len == 0) return error.ControlRequestFailed;
-    try std.Io.File.stdout().writeStreamingAll(io, client_response[0..client_len]);
-    try std.Io.File.stdout().writeStreamingAll(io, "\n");
     const parsed = try std.json.parseFromSlice(std.json.Value, a, client_response[0..client_len], .{});
     defer parsed.deinit();
     const ok = parsed.value.object.get("ok") orelse return error.InvalidResponse;
-    if (ok != .bool or !ok.bool) std.process.exit(1);
+    if (ok != .bool) return error.InvalidResponse;
+    if (command) |c| {
+        if (c.hook != null and !ok.bool) return error.AgentHookFailed;
+        if (ok.bool and c.request.action == .agent) {
+            const value = parsed.value.object.get("agent") orelse return error.InvalidResponse;
+            const success = value.object.get("ok").?.bool;
+            if (c.hook != null) {
+                if (!success) return error.AgentHookFailed;
+                return 0;
+            }
+            if (c.watch and c.request.agent.?.action == .events) {
+                if (value.object.get("gap").?.bool) return error.AgentEventGapResnapshotRequired;
+                for (value.object.get("events").?.array.items) |event| {
+                    const line = try std.json.Stringify.valueAlloc(a, event, .{});
+                    defer a.free(line);
+                    try std.Io.File.stdout().writeStreamingAll(io, line);
+                    try std.Io.File.stdout().writeStreamingAll(io, "\n");
+                }
+            } else {
+                const output = try std.json.Stringify.valueAlloc(a, value, .{});
+                defer a.free(output);
+                try std.Io.File.stdout().writeStreamingAll(io, output);
+                try std.Io.File.stdout().writeStreamingAll(io, "\n");
+            }
+            if (!success) std.process.exit(1);
+            return @intCast(value.object.get("revision").?.integer);
+        }
+        if (ok.bool and c.request.action == .read and !c.json) {
+            const value = parsed.value.object.get("text") orelse return error.InvalidResponse;
+            try std.Io.File.stdout().writeStreamingAll(io, value.string);
+            try std.Io.File.stdout().writeStreamingAll(io, "\n");
+            return 0;
+        }
+        if (ok.bool and c.request.action == .list) {
+            var selected: std.ArrayList(std.json.Value) = .empty;
+            defer selected.deinit(a);
+            for (parsed.value.object.get("terminals").?.array.items) |pane| {
+                const tab = pane.object.get("tab_id").?.string;
+                if (c.tab) |filter| if (!std.mem.eql(u8, filter, tab)) continue;
+                if (c.tabs) {
+                    var duplicate = false;
+                    for (selected.items) |item| {
+                        if (std.mem.eql(u8, item.object.get("tab_id").?.string, tab)) duplicate = true;
+                    }
+                    if (duplicate) continue;
+                }
+                try selected.append(a, pane);
+            }
+            var tab_items: std.ArrayList(struct { id: []const u8, title: []const u8, active: bool }) = .empty;
+            defer tab_items.deinit(a);
+            if (c.tabs) for (selected.items) |pane| {
+                try tab_items.append(a, .{ .id = pane.object.get("tab_id").?.string, .title = pane.object.get("tab_title").?.string, .active = pane.object.get("tab_active").?.bool });
+            };
+            const output = if (c.tabs) try std.json.Stringify.valueAlloc(a, .{ .ok = true, .items = tab_items.items }, .{}) else try std.json.Stringify.valueAlloc(a, .{ .ok = true, .items = selected.items }, .{});
+            defer a.free(output);
+            try std.Io.File.stdout().writeStreamingAll(io, output);
+            try std.Io.File.stdout().writeStreamingAll(io, "\n");
+            return 0;
+        }
+    }
+    try std.Io.File.stdout().writeStreamingAll(io, client_response[0..client_len]);
+    try std.Io.File.stdout().writeStreamingAll(io, "\n");
+    if (!ok.bool) std.process.exit(1);
+    return 0;
 }

@@ -91,6 +91,20 @@ func stubCreateWithLauncher(_ width: UInt32, _ height: UInt32, _ scale: Float,
                            _ command: UnsafePointer<CChar>?, _ directory: UnsafePointer<CChar>?) -> OpaquePointer? {
     stubCreate(width, height, scale)
 }
+@_cdecl("mostty_tab_create_for_pane")
+func stubCreateForPane(_ width: UInt32, _ height: UInt32, _ scale: Float,
+                       _ command: UnsafePointer<CChar>?, _ directory: UnsafePointer<CChar>?,
+                       _ id: UnsafePointer<CChar>?) -> OpaquePointer? {
+    stubCreate(width, height, scale)
+}
+@_cdecl("mostty_tab_viewport_text")
+func stubViewportText(_ tab: OpaquePointer?, _ buffer: UnsafeMutablePointer<UInt8>?, _ capacity: Int) -> Int {
+    let bytes = Array("test viewport".utf8)
+    if capacity == 0 { return bytes.count }
+    guard capacity >= bytes.count, let buffer = buffer else { return 0 }
+    buffer.update(from: bytes, count: bytes.count)
+    return bytes.count
+}
 func clipboard_test_created_tab() -> OpaquePointer? { tabCount > 0 ? OpaquePointer(tabs.advanced(by: tabCount - 1)) : nil }
 func clipboard_test_write_tab() -> OpaquePointer? { writeTab }
 @_cdecl("mostty_tab_destroy")

@@ -1,8 +1,11 @@
-//! Stateless host bridge, also linked into native interaction tests.
+//! Shared input transforms and main-thread agent bridge, also linked into native tests.
 const std = @import("std");
 const key_encode = @import("terminal/key_encode.zig");
 const paste = @import("terminal/paste.zig");
 const ssh = @import("ssh_config.zig");
+comptime {
+    _ = @import("agent_cli.zig");
+}
 
 export fn mostty_encode_key(key: u32, mods: u32, app_cursor: bool, buf: [*]u8, cap: usize) usize {
     var stack: [16]u8 = undefined;

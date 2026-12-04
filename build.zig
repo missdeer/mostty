@@ -265,6 +265,8 @@ fn buildMacosApp(b: *std.Build, target: std.Build.ResolvedTarget) void {
             .optimize = .fast,
         }),
     });
+    // Swift links the extracted objects directly, including JSON's f128 helpers.
+    core.bundle_compiler_rt = true;
     core.root_module.addImport("vt", vt);
     addMacosSdkPaths(vt, core);
     core.root_module.addImport("z2d", b.dependency("z2d", .{ .target = app_target, .optimize = .fast }).module("z2d"));

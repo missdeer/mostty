@@ -148,7 +148,7 @@ const optionalRgba = GridModel.optionalRgba;
 export fn mostty_tab_create(pixel_width: u32, pixel_height: u32, scale: f32) ?*Tab {
     const cfg = config();
     const launcher = if (cfg.launchers.len > 0) &cfg.launchers[0] else null;
-    return createTab(pixel_width, pixel_height, scale, launcher) catch null;
+    return createTab(pixel_width, pixel_height, scale, launcher, null) catch null;
 }
 
 /// The host copies launcher values when building the menu, so a config reload
@@ -159,13 +159,20 @@ export fn mostty_tab_create_with_launcher(pixel_width: u32, pixel_height: u32, s
         .command_line = std.mem.span(command),
         .working_directory = std.mem.span(directory),
     };
-    return createTab(pixel_width, pixel_height, scale, &launcher) catch null;
+    return createTab(pixel_width, pixel_height, scale, &launcher, null) catch null;
+}
+
+export fn mostty_tab_create_for_pane(pixel_width: u32, pixel_height: u32, scale: f32, command: ?[*:0]const u8, directory: ?[*:0]const u8, id: [*:0]const u8) ?*Tab {
+    const cfg = config();
+    const launcher: Config.Launcher = .{ .label = "", .command_line = if (command) |value| std.mem.span(value) else "", .working_directory = if (directory) |value| std.mem.span(value) else "" };
+    const selected = if (command != null) &launcher else if (cfg.launchers.len > 0) &cfg.launchers[0] else null;
+    return createTab(pixel_width, pixel_height, scale, selected, std.mem.span(id)) catch null;
 }
 
 // Split out so `errdefer` runs on failure: the exported wrapper returns an
 // optional, and `return null` is a normal (not error) return, which would skip
 // any errdefer cleanup and leak the Tab plus its renderer resources.
-fn createTab(pixel_width: u32, pixel_height: u32, scale: f32, launcher: ?*const Config.Launcher) !*Tab {
+fn createTab(pixel_width: u32, pixel_height: u32, scale: f32, launcher: ?*const Config.Launcher, agent_id: ?[]const u8) !*Tab {
     const cfg = config();
 
     const tab = try allocator.create(Tab);
@@ -191,6 +198,10 @@ fn createTab(pixel_width: u32, pixel_height: u32, scale: f32, launcher: ?*const 
     const command = try launcherCommand(launcher);
     defer if (command) |value| allocator.free(value);
 
+    const agent_env = try allocator.alloc(Config.EnvEntry, cfg.env.len + 1);
+    defer allocator.free(agent_env);
+    @memcpy(agent_env[0..cfg.env.len], cfg.env);
+    agent_env[cfg.env.len] = .{ .name = "MOSTTY_PANE_ID", .value = agent_id orelse "" };
     try tab.pty.init(.{
         .io = runtimeIo(),
         .terminal_allocator = allocator,
@@ -199,7 +210,7 @@ fn createTab(pixel_width: u32, pixel_height: u32, scale: f32, launcher: ?*const 
         .rows = @intCast(grid.rows),
         .working_directory = working_directory,
         .command = command,
-        .env = cfg.env,
+        .env = agent_env,
         .shell_integration = cfg.shell_integration,
         .images_enabled = cfg.images_enabled,
         .scrollback_limit_bytes = cfg.scrollback_limit_bytes,
@@ -916,8 +927,18 @@ export fn mostty_tab_at_bottom(tab_opt: ?*Tab) bool {
     return tab.pty.terminal.term.screens.active.viewportIsBottom();
 }
 
-/// Copy the current VT selection as UTF-8. A zero capacity queries the required
-/// byte count; an undersized buffer returns zero without splitting text.
+/// Main-thread viewport snapshot; a zero capacity queries the byte count.
+export fn mostty_tab_viewport_text(tab_opt: ?*Tab, buf: [*]u8, cap: usize) usize {
+    const tab = tab_opt orelse return 0;
+    const text = tab.pty.terminal.term.plainString(allocator) catch return 0;
+    defer allocator.free(text);
+    if (cap == 0) return text.len;
+    if (text.len > cap) return 0;
+    @memcpy(buf[0..text.len], text);
+    return text.len;
+}
+
+/// Copy the selection as UTF-8; cap == 0 queries size, undersized buffers return zero.
 export fn mostty_tab_selection_text(tab_opt: ?*Tab, buf: [*]u8, cap: usize) usize {
     const tab = tab_opt orelse return 0;
     const screen = tab.pty.terminal.term.screens.active;
@@ -1043,6 +1064,13 @@ test "bridge feeds content, renders a texture, and reports mode/selection" {
 
     const line = "hello world";
     mostty_tab_feed(tab, line.ptr, line.len);
+
+    var snapshot: [1024]u8 = undefined;
+    const required = mostty_tab_viewport_text(tab, &snapshot, 0);
+    try std.testing.expect(required > 0);
+    try std.testing.expectEqual(@as(usize, 0), mostty_tab_viewport_text(tab, &snapshot, required - 1));
+    const count = mostty_tab_viewport_text(tab, &snapshot, snapshot.len);
+    try std.testing.expect(std.mem.startsWith(u8, snapshot[0..count], line));
 
     var cols: u32 = 0;
     var rows: u32 = 0;
@@ -1613,7 +1641,7 @@ test "default config reaches a real renderer's font and pixel alpha" {
     const previous = loaded_config;
     loaded_config = cfg;
     defer loaded_config = previous;
-    const tab = try createTab(320, 96, 1, null);
+    const tab = try createTab(320, 96, 1, null, null);
     defer mostty_tab_destroy(tab);
     try std.testing.expectEqual((Config{}).font_size_pt.?, tab.renderer.font_size);
     try std.testing.expectEqualStrings((Config{}).font_families[0], tab.renderer.families.names[0]);

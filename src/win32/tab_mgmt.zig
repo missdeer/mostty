@@ -207,7 +207,11 @@ fn createPane(window: *Window, owner: *state.Tab, id: types.TabId, launcher: ?*c
     defer arena.deinit();
 
     const a = arena.allocator();
+    const agent_id = @import("automation.zig").paneId(a, id) catch |e| util.oom(e);
     const launch = shell_integration.prepare(a, if (launcher) |l| l.command_line else "C:\\Windows\\System32\\cmd.exe", global.config.env, global.config.shell_integration) catch |e| util.oom(e);
+    const env = a.alloc(Config.EnvEntry, launch.env.len + 1) catch |e| util.oom(e);
+    @memcpy(env[0..launch.env.len], launch.env);
+    env[launch.env.len] = .{ .name = "MOSTTY_PANE_ID", .value = agent_id };
     const command_line = util.utf16ZAllocMut(a, launch.command) catch |e| util.oom(e);
     var working_directory: ?[*:0]const u16 = null;
     if (launcher) |L| {
@@ -237,7 +241,7 @@ fn createPane(window: *Window, owner: *state.Tab, id: types.TabId, launcher: ?*c
         tab.id,
         &tab.reader_stop,
         &tab.pty_ring,
-        launch.env,
+        env,
     ) catch {
         // User-configurable launchers can fail (bad path, missing exe, etc.);
         // surface and abandon this tab rather than crashing the whole app.
@@ -274,6 +278,7 @@ fn createPane(window: *Window, owner: *state.Tab, id: types.TabId, launcher: ?*c
     global.config.theme.applyToNewTerminal(tab.term);
 
     window.panes.append(global.gpa.allocator(), tab) catch util.oom(error.OutOfMemory);
+    @import("../agent_state.zig").store.register(global.gpa.allocator(), agent_id) catch |e| std.debug.panic("agent registration: {t}", .{e});
     return tab;
 }
 
@@ -369,6 +374,9 @@ pub fn destroyPane(window: *Window, pane: *Tab) void {
 }
 
 fn releasePane(window: *Window, tab: *Tab) void {
+    const agent_id = @import("automation.zig").paneId(global.gpa.allocator(), tab.id) catch |e| util.oom(e);
+    defer global.gpa.allocator().free(agent_id);
+    @import("../agent_state.zig").store.remove(agent_id);
     tab.closing = true;
     native.destroy(window, tab);
     for (window.panes.items, 0..) |pane, i| {
