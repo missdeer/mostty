@@ -52,6 +52,18 @@ struct ClipboardTests {
             print("\(condition ? "PASS" : "FAIL"): \(rule)")
             if !condition { failures += 1 }
         }
+        do {
+            var recovered: [MosttyTerminalView] = []
+            for index in 0..<2 {
+                let pane = MosttyTerminalView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+                pane.resumeIndex = index
+                pane.resyncSurface(scale: 2)
+                recovered.append(pane)
+            }
+            expect(testResumeSelections == [0, 1] && recovered.allSatisfy { $0.window == nil && $0.hasStartedSession },
+                   "every recovered session starts without selecting or attaching its tab")
+            for pane in recovered { pane.shutdown() }
+        }
         func clipboard(_ text: String) {
             pasteboard.clearContents()
             precondition(pasteboard.setString(text, forType: .string), "System pasteboard is unavailable")

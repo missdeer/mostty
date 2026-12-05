@@ -57,6 +57,7 @@ pub fn onCreate(hwnd: win32.HWND, _: win32.WPARAM, _: win32.LPARAM) ?win32.LRESU
     for (restore.pending) |record| {
         restore.selected = record;
         tab_mgmt.newTab(window);
+        restore.selected = null;
     }
     if (window.panes.items.len == 0) tab_mgmt.newTab(window);
     // WM_CREATE failure destroys the native window instead of publishing an

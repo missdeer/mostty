@@ -388,7 +388,7 @@ final class MosttyTerminalView: NSView, NSTextInputClient {
 
     var resumeIndex: Int?
     private func setupIfNeeded() {
-        guard !closed, tab == nil, window != nil, bounds.width > 1, bounds.height > 1 else { return }
+        guard !closed, tab == nil, window != nil || resumeIndex != nil, bounds.width > 1, bounds.height > 1 else { return }
         layoutSurface()
         let scale = currentScale()
         let (pw, ph) = pixelSize()

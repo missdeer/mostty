@@ -1039,6 +1039,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if !window.setFrameUsingName("main") { window.center() }
         window.setFrameAutosaveName("main")
         window.makeKeyAndOrderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
         model.focusActivePane()
         NSApp.activate(ignoringOtherApps: true)
         model.applyInitialWindowState()
