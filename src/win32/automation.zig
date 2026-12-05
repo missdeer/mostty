@@ -221,11 +221,12 @@ pub fn runClient(a: std.mem.Allocator, pid: ?u32, command: ?cli.Command) !void {
         };
         if (pane.len == 0) return;
         const io = std.Io.Threaded.global_single_threaded.io();
-        const sequence: u64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).toNanoseconds(), 1000));
         var buffer: [4096]u8 = undefined;
         var reader = std.Io.File.stdin().readerStreaming(io, &buffer);
         const input = try reader.interface.allocRemaining(hook_allocator, .limited(limit));
-        c.request = (try cli.hookRequest(hook_allocator, name, pane, input, sequence)) orelse return;
+        const report = (try cli.hookOsc(hook_allocator, name, input)) orelse return;
+        try std.Io.File.stdout().writeStreamingAll(io, report);
+        return;
     };
     while (true) {
         const revision = try clientOnce(a, target, current);

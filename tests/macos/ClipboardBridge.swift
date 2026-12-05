@@ -1,4 +1,15 @@
 import AppKit
+
+@_cdecl("mostty_resume_count")
+func stubResumeCount() -> Int { 0 }
+@_cdecl("mostty_resume_select")
+func stubResumeSelect(_ index: Int) -> Bool {
+    testResumeSelections.append(index)
+    return index < 2
+}
+var testResumeSelections: [Int] = []
+@_cdecl("mostty_resume_preserve")
+func stubResumePreserve() {}
 import Metal
 import ObjectiveC
 

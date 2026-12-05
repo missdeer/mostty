@@ -9,7 +9,7 @@ pub var decode_image: ?vt.sys.DecodePngFn = null;
 allocator: std.mem.Allocator,
 enabled: bool = true,
 state: enum { normal, prefix, payload, escape } = .normal,
-kind: enum { sixel, iterm, iterm_begin, iterm_part, iterm_end } = .sixel,
+kind: enum { sixel, iterm, iterm_begin, iterm_part, iterm_end, status, program_resume } = .sixel,
 prefix: [64]u8 = undefined,
 prefix_len: usize = 0,
 payload: std.ArrayList(u8) = .empty,
@@ -62,7 +62,7 @@ pub fn feed(self: *InlineImages, stream: anytype, bytes: []const u8) void {
             }
             if (count > 0) {
                 if (!self.discard) {
-                    const available = Sixel.max_bytes -| self.payload.items.len;
+                    const available = self.payloadLimit() -| self.payload.items.len;
                     self.payload.appendSlice(self.allocator, bytes[i..][0..@min(count, available)]) catch {
                         self.discard = true;
                     };
@@ -96,12 +96,14 @@ fn next(self: *InlineImages, stream: anytype, ch: u8) void {
             self.prefix_len += 1;
             const prefix = self.prefix[0..self.prefix_len];
             const matched = switch (self.kind) {
-                .iterm, .iterm_begin, .iterm_part, .iterm_end => blk: {
+                .iterm, .iterm_begin, .iterm_part, .iterm_end, .status, .program_resume => blk: {
                     inline for (.{
                         .{ "]1337;File=", .iterm },
                         .{ "]1337;MultipartFile=", .iterm_begin },
                         .{ "]1337;FilePart=", .iterm_part },
                         .{ "]1337;FileEnd", .iterm_end },
+                        .{ "]7501;", .status },
+                        .{ "]7577;", .program_resume },
                     }) |entry| {
                         if (std.mem.startsWith(u8, entry[0], prefix)) {
                             if (prefix.len == entry[0].len) self.kind = entry[1];
@@ -125,7 +127,7 @@ fn next(self: *InlineImages, stream: anytype, ch: u8) void {
                 // The held introducer belongs to us; cancel upstream's ESC.
                 stream.nextSlice("\x18");
                 self.state = .payload;
-                self.discard = !self.enabled;
+                self.discard = !self.enabled and self.kind != .status and self.kind != .program_resume;
                 self.transparent = false;
                 self.payload.clearRetainingCapacity();
                 if (self.kind == .sixel) {
@@ -142,11 +144,11 @@ fn next(self: *InlineImages, stream: anytype, ch: u8) void {
             },
             0x1b => self.state = .escape,
             0x07 => if (self.kind != .sixel) {
-                self.finish(stream.handler.terminal);
+                self.finishStream(stream);
             },
             else => {
                 if (!self.discard) {
-                    if (self.payload.items.len == Sixel.max_bytes) {
+                    if (self.payload.items.len == self.payloadLimit()) {
                         self.discard = true;
                     } else self.payload.append(self.allocator, ch) catch {
                         self.discard = true;
@@ -156,7 +158,7 @@ fn next(self: *InlineImages, stream: anytype, ch: u8) void {
         },
         .escape => {
             if (ch == '\\') {
-                self.finish(stream.handler.terminal);
+                self.finishStream(stream);
             } else {
                 self.transferring = false;
                 self.reset();
@@ -165,6 +167,17 @@ fn next(self: *InlineImages, stream: anytype, ch: u8) void {
             }
         },
     }
+}
+
+fn payloadLimit(self: *const InlineImages) usize {
+    return if (self.kind == .status or self.kind == .program_resume) 4087 else Sixel.max_bytes;
+}
+
+fn finishStream(self: *InlineImages, stream: anytype) void {
+    if (self.kind == .status or self.kind == .program_resume) {
+        defer self.reset();
+        if (!self.discard) stream.handler.programReport(self.kind == .program_resume, self.payload.items);
+    } else self.finish(stream.handler.terminal);
 }
 
 fn forwardPrefix(self: *InlineImages, stream: anytype, ch: u8) void {
@@ -194,6 +207,7 @@ fn finish(self: *InlineImages, term: *vt.Terminal) void {
 
 fn complete(self: *InlineImages, term: *vt.Terminal) !void {
     switch (self.kind) {
+        .status, .program_resume => unreachable,
         .sixel, .iterm => try self.display(term, self.payload.items),
         .iterm_begin => {
             self.transferring = false;

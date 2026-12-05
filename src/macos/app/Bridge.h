@@ -14,6 +14,9 @@ bool mostty_agent_register(const uint8_t *ptr, size_t len);
 void mostty_agent_remove(const uint8_t *ptr, size_t len);
 size_t mostty_agent_request(const uint8_t *ptr, size_t len, uint8_t *buf, size_t cap);
 size_t mostty_agent_cli_parse(const uint8_t *ptr, size_t len, uint8_t *buf, size_t cap);
+size_t mostty_resume_count(void);
+bool mostty_resume_select(size_t index);
+void mostty_resume_preserve(void);
 size_t mostty_agent_hook_request(const uint8_t *name, size_t name_len, const uint8_t *pane, size_t pane_len,
                                 const uint8_t *ptr, size_t len, uint8_t *buf, size_t cap);
 

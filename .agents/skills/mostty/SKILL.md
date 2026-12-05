@@ -67,23 +67,27 @@ interrupting a process must stay within the user's requested task and authorizat
 ## Agent state
 
 `Mostty agent list` returns `items` containing pane `id`, agent `name`, `session`,
-`sequence`, `state`, `reason`, plus the process-local journal `revision`.
-States are `unknown`, `working`, `waiting`, `done`, `exited`; `done` means a turn
-ended, not that tests passed. Unhooked panes stay `unknown`.
+`sequence`, `state`, `reason`, `record_id`, `title`, `message`, `progress`, plus
+the process-local journal `revision`. OSC 7501 states are `idle`, `working`,
+`blocked`, `done`, `error`; `done` does not mean tests passed. Unhooked panes
+start `unknown`. Identify records by pane `id` plus `record_id`.
 
 `Mostty agent watch` emits an initial snapshot followed by NDJSON changes.
 `--since REVISION` resumes retained events. The 64-event journal reports a gap
 as an error: restart without `--since` to obtain a new snapshot. `removed: true`
-means the pane closed. Windows accepts the same `--target-process PID` prefix.
+means a record was cleared, expired, evicted, reset, or its pane closed.
+Windows accepts the same `--target-process PID` prefix.
 Watch checks state events every 250 ms; it does not read terminal output.
 
 Agents started in new panes inherit `MOSTTY_PANE_ID`. `agent hook NAME` consumes
 stdin JSON for claude, codex, gemini, antigravity, pi, omp, or opencode; use the
 bundled Windows wrapper for shell hooks. A hook failure exits 1, never 2.
-Manual integrations use `agent report --pane ID --name NAME --session ID
+Legacy integrations use `agent report --pane ID --name NAME --session ID
 --seq N --state working [--start] [--reason TEXT]`; sequence numbers must increase
 across all owners of the pane. `--start` claims a session; later reports must
-match it. Native hook sequences use Unix microseconds at hook launch.
+match it. Native hooks now emit OSC 7501 without a session ownership claim.
+New integrations should emit OSC 7501 directly. OSC 7577 provides authenticated
+restart recovery; see [protocol details](../../../docs/program-protocols.md).
 
 For installation and agent-specific limits, read
 [the deployment guide](../../../resources/mostty/agent-hooks.md) in the repository, or its

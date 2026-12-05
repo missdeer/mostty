@@ -1,8 +1,10 @@
 # Agent hooks: installation and status
 
 Mostty accepts lifecycle reports without reading prompts or guessing activity from
-terminal output. The same CLI works on Windows and macOS. It stores one current
-agent session per pane and an in-memory journal of 64 changes per Mostty process.
+terminal output. Hooks emit OSC 7501 on Windows and macOS. Each pane supports
+64 hierarchical program records, with a journal of 64 changes per Mostty process.
+Native OSC 7501 programs need no hooks. OSC 7577 restart recovery is documented
+in the repository's `docs/program-protocols.md`.
 
 ## Deploy Mostty first
 
@@ -15,8 +17,9 @@ Open new tabs/panes after updating. Existing shells do not acquire new environme
 variables. Check `$env:MOSTTY_PANE_ID` in PowerShell or `$MOSTTY_PANE_ID` in a POSIX
 shell. The value must match `Mostty pane list`. Do not copy an ID from another pane.
 Hooks inherit this value automatically. Outside Mostty the native hook command
-does nothing. Running an agent remotely through SSH requires an explicit remote
-reporting integration; the local pane variable is not automatically forwarded.
+does nothing. Native OSC 7501 reports work through SSH without these adapters.
+Bundled adapters need installation on the reporting host. Never forward
+`OSC7577_TOKEN` to a remote machine.
 
 Set `MOSTTY_EXECUTABLE` to the absolute native executable path for the Pi, OMP and
 OpenCode extensions. If unset, they use `Mostty.exe` from PATH on Windows, or
@@ -34,7 +37,9 @@ Mostty --target-process PID agent watch
 
 The last form selects a Windows process when more than one Mostty is running.
 `list` returns JSON with `revision` and `items`. Each item has pane `id`, `name`,
-`session`, `sequence`, `state`, `reason`. Join its ID to `pane list` for tab/title.
+`session`, `sequence`, `state`, `reason`, `record_id`, `title`, `message`, `progress`.
+Join its ID to `pane list` for tab/title; record identity is `(id, record_id)`.
+OSC records have no vendor session ownership; sequence is a local revision.
 Unhooked panes report `unknown` with empty name/session.
 
 `watch` emits one initial snapshot, then one NDJSON object per retained event:
@@ -48,15 +53,17 @@ valid only for that running application instance. Closing a pane publishes an
 
 | State | Meaning |
 | --- | --- |
-| `unknown` | No reliable activity signal, session just started, or interrupted/error |
+| `unknown` | Unreported pane placeholder (or legacy CLI report) |
+| `idle` | Session started or interrupted; waiting for the next instruction |
 | `working` | Agent is executing or has automatic/background continuation |
-| `waiting` | Hook reported a permission or interactive user-input wait |
+| `blocked` | Hook reported a permission or interactive user-input wait |
 | `done` | Agent reported the current turn finished; success is not implied |
-| `exited` | SessionEnd received; this does not necessarily mean the shell exited |
+| `error` | A native program reported failure |
 
 These are hook states, not process-liveness measurements. A forced kill, a missing
 exit hook, or a reporting failure can leave the last state visible until the next
-report or pane close. There is no fabricated idle timeout. State is exposed through
+report or pane close. OSC 133 A clears working/blocked; SessionEnd clears the
+root and its children. Done/error survive shell prompts. State is exposed through
 the CLI; this change does not add tab-bar badges or task notifications.
 
 ## Claude Code, Codex, Gemini CLI and Antigravity CLI
@@ -111,10 +118,10 @@ agent's hook inspection UI to confirm entries loaded. Avoid installing the same
 integration at both user and project scope.
 
 Claude Notification should match `permission_prompt|elicitation_dialog`; Gemini
-Notification should match `ToolPermission`. Permission events report waiting;
+Notification should match `ToolPermission`. Permission events report blocked;
 subsequent tool events restore working. AskUserQuestion/ask_question/ask_user tool
-starts also report waiting. SessionStart claims the session as unknown, Stop or
-AfterAgent reports done, SessionEnd reports exited. Keep reporting hooks
+starts also report blocked. SessionStart reports idle, Stop or
+AfterAgent reports done, SessionEnd clears status. Keep reporting hooks
 synchronous: asynchronous SessionStart can arrive after later events.
 
 Antigravity has a different schema: add the generated `mostty-status` top-level
@@ -167,7 +174,7 @@ that exposes agent_settled and ui_prompt events. The current upstream package is
 
 OMP checks `ctx.agent.kind === "main"`, so subagents cannot overwrite the pane's
 main state. agent_end is done only without `willContinue` or `awaitingAsyncWork`.
-session_switch reclaims ownership for the new session. The documented ExtensionAPI
+session_switch reports idle for the new session. The documented ExtensionAPI
 does not expose Pi's ui_prompt events; this adapter does not claim reliable
 permission/user-input waiting for OMP.
 
@@ -186,8 +193,8 @@ For OpenCode V2 add its plugin directory to the existing `plugins` array in
 ```
 
 It uses the installed `@opencode/plugin` API and public event stream. Busy/retry
-status means working; idle means done; permissions/forms mean waiting; execution
-error/interruption means unknown. Cleanup reports SessionEnd. Session ownership
+status means working; idle means done; permissions/forms mean blocked; execution
+error/interruption means idle. Cleanup reports SessionEnd. Session ownership
 is checked through the native session API before emitting status.
 
 For V1 copy `opencode-v1.js` and `report.mjs` together into project
@@ -198,6 +205,9 @@ interchangeable. No extra npm dependency is added by Mostty.
 
 ## Custom agents and failure behavior
 
+New integrations should emit OSC 7501 directly. The following private CLI
+remains for compatibility; its session checks do not apply to OSC records.
+
 ```text
 Mostty agent report --pane PANE_ID --name custom --session SESSION_ID --seq 100 --state unknown --start
 Mostty agent report --pane PANE_ID --name custom --session SESSION_ID --seq 101 --state working
@@ -205,19 +215,20 @@ Mostty agent report --pane PANE_ID --name custom --session SESSION_ID --seq 102 
 ```
 
 Sequence numbers must strictly increase for the pane, including a new owner.
-Native hook adapters use Unix microseconds captured before reading stdin.
+Legacy callers supply their own sequence numbers.
 `--start` claims ownership; all subsequent reports must match name and session.
 Stale events and wrong sessions fail without changing state. Text fields are
 UTF-8, at most 128 bytes, without control characters. Prompts/tool arguments,
 transcripts and model responses are ignored and never stored in status records.
 
-Hook success is silent on stdout. Reporting failures exit 1 (nonblocking warning),
+The Windows native hook encoder writes OSC to stdout; bundled adapters relay it
+to the controlling console. macOS writes to `/dev/tty`. Reporting failures exit 1 (nonblocking warning),
 never the agent-reserved blocking code 2. Generic CLI errors may use code 2.
 There are no automatic input/report retries after a timeout. The JS reporter
 serializes callbacks and uses a five-second child timeout. The Windows wrapper
 waits at most ten seconds; hook configuration uses three seconds to keep agent
-latency bounded. Inspect stderr on failures. A failed SessionStart requires
-restarting the agent or explicitly claiming the correct session before reporting.
+latency bounded. Inspect stderr on failures. Later valid OSC reports replace
+the record even if SessionStart was missed.
 
 To uninstall, remove only the Mostty handler entries / mostty-status group, or
 the Pi/OMP extension path / OpenCode plugin entry, then restart that agent.

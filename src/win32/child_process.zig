@@ -146,6 +146,14 @@ pub const ChildProcess = struct {
             if (!emitted.items[oi]) try modified.append(allocator, override);
         }
 
+        // Disabled resume must remove an inherited token, not advertise an empty one.
+        var token_index: usize = 0;
+        while (token_index < modified.items.len) {
+            if (std.mem.eql(u16, modified.items[token_index], win32.L("OSC7577_TOKEN="))) {
+                _ = modified.orderedRemove(token_index);
+            } else token_index += 1;
+        }
+
         var total: usize = 1; // final double null
         for (modified.items) |e| total += e.len + 1;
         const buf = try allocator.alloc(u16, total);
@@ -494,6 +502,16 @@ pub const ChildProcess = struct {
         }
     }
 };
+
+test "disabled resume removes its token while enabled resume replaces inherited credentials" {
+    const a = std.testing.allocator;
+    const disabled = try ChildProcess.buildChildEnvBlock(a, &.{ .{ .name = "OSC7577_TOKEN", .value = "old" }, .{ .name = "OSC7577_TOKEN", .value = "" } });
+    defer a.free(disabled);
+    try std.testing.expect(std.mem.indexOf(u16, disabled, win32.L("OSC7577_TOKEN=")) == null);
+    const enabled = try ChildProcess.buildChildEnvBlock(a, &.{.{ .name = "OSC7577_TOKEN", .value = "new-pane-token" }});
+    defer a.free(enabled);
+    try std.testing.expect(std.mem.indexOf(u16, enabled, win32.L("OSC7577_TOKEN=new-pane-token")) != null);
+}
 
 const InputWriter = struct {
     handle: win32.HANDLE,

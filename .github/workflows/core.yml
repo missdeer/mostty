@@ -27,6 +27,7 @@ jobs:
           set -o pipefail
           mkdir -p tmp/ci-core
           zig test src/agent_cli.zig -O ${{ matrix.optimize }} 2>&1 | tee tmp/ci-core/agents.log
+          zig test src/terminal/program_resume.zig -O ${{ matrix.optimize }} 2>&1 | tee tmp/ci-core/resume.log
           zig build test -Dcore-only -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee tmp/ci-core/unit.log
       - name: Preserve shared test evidence
         if: always()

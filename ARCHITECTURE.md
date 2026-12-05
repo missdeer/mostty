@@ -1203,16 +1203,27 @@ thread. Both expose tab ownership, viewport text snapshots and literal input.
 The macOS viewport C ABI copies text into caller-owned memory on the main thread.
 See `.agents/skills/mostty/SKILL.md` for the command contract and operating limits.
 
-`agent_state.zig` owns one hook status per registered pane and a 64-change replay
+`agent_state.zig` owns up to 64 OSC 7501 records per pane and a 64-change replay
 journal, accessed only on the UI thread on both hosts. Child launch environments
 receive `MOSTTY_PANE_ID`; macOS passes the host UUID through an explicit creation
 ABI. Pane teardown unregisters status and records removal. Native `agent hook`
-maps vendor events without retaining prompt/tool content; `agent report` enforces
-session ownership and increasing sequence numbers. `agent list/watch` expose state
+maps vendor events to OSC 7501 without retaining prompt/tool content; legacy
+`agent report` retains session ownership and increasing sequence numbers.
+`agent list/watch` expose state
 and journal events; watch polls every 250 ms, pages at 16 events, and fails on a
 replay gap. The macOS CLI uses the same Zig parser, event mapper and state store
 through C ABI functions. Packaged hook adapters and deployment instructions live
 in `resources/mostty/` and are installed by the existing resource packaging step.
+
+`terminal/inline_images.zig` also recognizes bounded OSC 7501/7577 payloads before
+upstream dispatch; `terminal/session.zig` routes them through native host hooks.
+Status parsing lives in `terminal/program_status.zig`; prompt/reset actions clear
+records according to their protocol lifetime. `terminal/program_resume.zig`
+authenticates resume reports and validates argv. `program_restore.zig` owns fresh
+per-pane tokens, atomic account-private records and startup claims. Native hosts
+launch claimed argv as a new first PTY process without shell-source interpolation.
+Application shutdown preserves records; individual pane teardown removes them.
+See `docs/program-protocols.md` for limits, trust boundaries and recovery scope.
 
 
 ### 9.1 PTY → screen → frame

@@ -139,8 +139,11 @@ enum MosttyCommandLine {
                                                        inputBytes, inputBytes.count, &output, output.count)
                 guard length > 0 else { throw TerminalAutomation.Failure("Invalid hook payload") }
                 let decoded = try JSONSerialization.jsonObject(with: Data(output.prefix(length)), options: [.fragmentsAllowed])
-                guard let mapped = decoded as? [String: Any] else { return 0 }
-                request = mapped
+                guard let report = decoded as? String else { return 0 }
+                let tty = try FileHandle(forWritingTo: URL(fileURLWithPath: "/dev/tty"))
+                defer { try? tty.close() }
+                try tty.write(contentsOf: Data(report.utf8))
+                return 0
             }
             let watch = command["watch"] as? Bool ?? false
             while true {

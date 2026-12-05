@@ -386,12 +386,17 @@ final class MosttyTerminalView: NSView, NSTextInputClient {
         return (w, h)
     }
 
+    var resumeIndex: Int?
     private func setupIfNeeded() {
-        guard !closed, tab == nil, window != nil, bounds.width > 1, bounds.height > 1 else { return }
+        guard !closed, tab == nil, window != nil || resumeIndex != nil, bounds.width > 1, bounds.height > 1 else { return }
         layoutSurface()
         let scale = currentScale()
         let (pw, ph) = pixelSize()
         let created: OpaquePointer?
+        if let index = resumeIndex {
+            guard mostty_resume_select(index) else { return }
+            resumeIndex = nil
+        }
         if let launcher = launcher {
             created = mostty_tab_create_for_pane(pw, ph, Float(scale), launcher.command, launcher.directory, automationID)
         } else {

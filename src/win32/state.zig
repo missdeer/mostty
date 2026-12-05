@@ -47,6 +47,7 @@ pub const Pane = struct {
     id: TabId,
     child_process: ChildProcess,
     session: TerminalSession,
+    program_restore: ?@import("../program_restore.zig").Pane = null,
     // Borrowed alias into session for the renderer and interaction paths.
     term: *vt.Terminal,
     mouse_last_cell: ?vt.Coordinate = null,

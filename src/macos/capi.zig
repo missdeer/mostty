@@ -173,6 +173,7 @@ export fn mostty_tab_create_for_pane(pixel_width: u32, pixel_height: u32, scale:
 // optional, and `return null` is a normal (not error) return, which would skip
 // any errdefer cleanup and leak the Tab plus its renderer resources.
 fn createTab(pixel_width: u32, pixel_height: u32, scale: f32, launcher: ?*const Config.Launcher, agent_id: ?[]const u8) !*Tab {
+    defer @import("../program_restore.zig").selected = null;
     const cfg = config();
 
     const tab = try allocator.create(Tab);
@@ -211,6 +212,7 @@ fn createTab(pixel_width: u32, pixel_height: u32, scale: f32, launcher: ?*const 
         .working_directory = working_directory,
         .command = command,
         .env = agent_env,
+        .agent_id = agent_id orelse "",
         .shell_integration = cfg.shell_integration,
         .images_enabled = cfg.images_enabled,
         .scrollback_limit_bytes = cfg.scrollback_limit_bytes,
@@ -955,6 +957,20 @@ export fn mostty_tab_selection_text(tab_opt: ?*Tab, buf: [*]u8, cap: usize) usiz
 
 comptime {
     _ = @import("../input_capi.zig");
+}
+
+test "a failed surface creation must not arm an ordinary pane with a restore command" {
+    const restore = @import("../program_restore.zig");
+    const previous_restore = restore.selected;
+    defer restore.selected = previous_restore;
+    var cfg = Config.parse(allocator, "", "restore-failure-test");
+    defer cfg.deinit();
+    const previous_config = loaded_config;
+    loaded_config = cfg;
+    defer loaded_config = previous_config;
+    restore.selected = .{ .pid = 1, .time = 1, .argv = &.{"must-not-run"} };
+    try std.testing.expectEqual(@as(?*Tab, null), mostty_tab_create(0, 0, 1));
+    try std.testing.expect(restore.selected == null);
 }
 
 test "hidden trim releases render resources, preserves VT state and restores the current geometry pixel-exactly" {

@@ -42,7 +42,7 @@ fn resources(a: std.mem.Allocator, env: []const Config.EnvEntry) !?[]const u8 {
 }
 
 // Quote one argument using the Windows CRT rules, including trailing backslashes.
-fn quote(a: std.mem.Allocator, arg: []const u8) ![]const u8 {
+pub fn quote(a: std.mem.Allocator, arg: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.append(a, '"');
     var slashes: usize = 0;

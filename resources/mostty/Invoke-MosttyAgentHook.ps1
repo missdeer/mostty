@@ -27,6 +27,14 @@ try {
         $process.StandardInput.Close()
         if (!$process.WaitForExit(10000)) { $process.Kill(); throw 'Mostty hook timed out; do not retry automatically' }
         if ($process.ExitCode -ne 0) { throw ($stderr.GetAwaiter().GetResult() + $stdout.GetAwaiter().GetResult()) }
+        $report = $stdout.GetAwaiter().GetResult()
+        if ($report) {
+            $tty = [IO.File]::Open('CONOUT$', [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+            try {
+                $bytes = [Text.Encoding]::UTF8.GetBytes($report)
+                $tty.Write($bytes, 0, $bytes.Length)
+            } finally { $tty.Dispose() }
+        }
     } finally { $process.Dispose() }
 } catch {
     [Console]::Error.WriteLine("Mostty hook: $_")

@@ -149,7 +149,23 @@ pub fn hookRequest(a: std.mem.Allocator, name: []const u8, pane: []const u8, inp
     } else if (std.mem.eql(u8, hook.hook_event_name, "UserPromptSubmit") or std.mem.eql(u8, hook.hook_event_name, "PreToolUse") or std.mem.eql(u8, hook.hook_event_name, "PostToolUse")) blk: {
         break :blk if (std.mem.eql(u8, hook.hook_event_name, "PreToolUse") and (std.mem.eql(u8, hook.tool_name, "AskUserQuestion") or std.mem.eql(u8, hook.tool_name, "ask_question") or std.mem.eql(u8, hook.tool_name, "ask_user"))) .waiting else .working;
     } else return null;
-    return .{ .action = .agent, .id = pane, .agent = .{ .action = .report, .id = pane, .report = .{ .name = name, .session = hook.session_id, .sequence = sequence, .state = state, .start = std.mem.eql(u8, hook.hook_event_name, "SessionStart"), .reason = if (state == .waiting) "user_input_or_permission" else "" } } };
+    const permission = std.mem.eql(u8, hook.hook_event_name, "PermissionRequest") or std.mem.eql(u8, hook.notification_type, "permission_prompt");
+    return .{ .action = .agent, .id = pane, .agent = .{ .action = .report, .id = pane, .report = .{ .name = name, .session = hook.session_id, .sequence = sequence, .state = state, .start = std.mem.eql(u8, hook.hook_event_name, "SessionStart"), .reason = if (state == .waiting) (if (permission) "permission" else "question") else "" } } };
+}
+
+pub fn hookOsc(a: std.mem.Allocator, name: []const u8, input: []const u8) !?[]const u8 {
+    const request = (try hookRequest(a, name, "", input, 1)) orelse return null;
+    const report = request.agent.?.report.?;
+    const state = switch (report.state) {
+        .unknown => "idle",
+        .working => "working",
+        .waiting => "blocked",
+        .done => "done",
+        .exited => "clear",
+        else => unreachable,
+    };
+    const permission = std.mem.eql(u8, report.reason, "permission");
+    return try std.fmt.allocPrint(a, "\x1b]7501;state={s}:app={s}{s}\x1b\\", .{ state, name, if (report.state == .waiting) (if (permission) ":kind=permission" else ":kind=question") else "" });
 }
 
 fn bridgeResult(a: std.mem.Allocator, value: anytype, buf: [*]u8, cap: usize) usize {
@@ -182,9 +198,10 @@ export fn mostty_agent_hook_request(name: [*]const u8, name_len: usize, pane: [*
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const sequence: u64 = @intCast(@divTrunc(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toNanoseconds(), 1000));
-    const request = hookRequest(a, name[0..name_len], pane[0..pane_len], ptr[0..len], sequence) catch return 0;
-    return bridgeResult(a, request, buf, cap);
+    _ = pane;
+    _ = pane_len;
+    const report = hookOsc(a, name[0..name_len], ptr[0..len]) catch return 0;
+    return bridgeResult(a, report, buf, cap);
 }
 
 pub fn keyBytes(name: []const u8, app_cursor: bool, buffer: *[16]u8) ![]const u8 {
@@ -246,4 +263,12 @@ test "hook payloads map lifecycle and ignore unrelated notifications without cop
     const settled = (try hookRequest(a, "antigravity", "pane", "{\"hookEventName\":\"Stop\",\"conversationId\":\"s\",\"fullyIdle\":true}", 2)).?;
     try std.testing.expectEqual(agents.State.done, settled.agent.?.report.?.state);
     try std.testing.expectEqual(@as(?Request, null), try hookRequest(a, "antigravity", "pane", "{\"hookEventName\":\"PostInvocation\",\"conversationId\":\"s\"}", 1));
+}
+
+test "hook encoder maps permission and question waits without inspecting prompt content" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("\x1b]7501;state=blocked:app=claude:kind=question\x1b\\", (try hookOsc(a, "claude", "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"AskUserQuestion\",\"prompt\":\"PermissionRequest\"}")).?);
+    try std.testing.expectEqualStrings("\x1b]7501;state=blocked:app=gemini:kind=permission\x1b\\", (try hookOsc(a, "gemini", "{\"hook_event_name\":\"Notification\",\"notification_type\":\"ToolPermission\"}")).?);
 }
