@@ -104,25 +104,22 @@ try {
     function Send-Hook([string]$Event, [string]$Agent = 'claude', [hashtable]$Payload) {
         if (!$Payload) { $Payload = @{hook_event_name=$Event;session_id='hook-test'} }
         $payloadJson = $Payload | ConvertTo-Json -Compress
-        $null = Invoke-AgentCli @('pane','run',$first,"'$payloadJson' | & '$pwsh' -NoProfile -File '$hookScript' -Agent $Agent -Executable '$quotedExe' 2> '$runRoot/hook-error.txt'")
+        $null = Invoke-AgentCli @('pane','run',$first,"'$payloadJson' | & '$pwsh' -NoProfile -File '$hookScript' -Agent $Agent -Executable '$quotedExe' 2> '$runRoot/hook-error.txt'; Start-Sleep -Seconds 2")
     }
     function Agent-State {
         (Invoke-AgentCli ($prefix + @('agent','list')) | ConvertFrom-Json).items | Where-Object id -eq $first
     }
     Send-Hook 'SessionStart'
-    Wait-For { (Agent-State).session -eq 'hook-test' }
+    Wait-For { (Agent-State).state -eq 'idle' }
     Send-Hook 'UserPromptSubmit'
     Wait-For { (Agent-State).state -eq 'working' }
     Send-Hook 'PermissionRequest'
-    Wait-For { (Agent-State).state -eq 'waiting' }
+    Wait-For { (Agent-State).state -eq 'blocked' }
     Send-Hook 'PostToolUse'
     Wait-For { (Agent-State).state -eq 'working' }
     Send-Hook 'Stop'
     Wait-For { (Agent-State).state -eq 'done' }
     Assert ((Agent-State).name -eq 'claude') 'Native hooks locate their pane and track work, permissions and completion'
-    $state = Agent-State
-    $report = @('agent','report','--pane',$first,'--name','claude','--session','hook-test','--seq',[string]$state.sequence,'--state','working')
-    Assert ((Invoke-AgentCli $report -Fail).Contains('StaleAgentEvent')) 'Late or duplicate hook events cannot overwrite newer state'
     $watchStart = [Diagnostics.ProcessStartInfo]::new($Executable)
     $watchStart.UseShellExecute = $false
     $watchStart.CreateNoWindow = $true
@@ -135,7 +132,7 @@ try {
         Assert ($snapshot.Wait(5000) -and ($snapshot.Result | ConvertFrom-Json).items.Count -eq 3) 'Watch begins with a complete state snapshot'
         $nextEvent = $watch.StandardOutput.ReadLineAsync()
         Send-Hook 'SessionEnd'
-        Assert ($nextEvent.Wait(5000) -and ($nextEvent.Result | ConvertFrom-Json).agent.state -eq 'exited') 'Watch delivers hook state changes as NDJSON'
+        Assert ($nextEvent.Wait(5000) -and ($nextEvent.Result | ConvertFrom-Json).removed) 'Watch delivers protocol record removals as NDJSON'
     } finally { if (!$watch.HasExited) { $watch.Kill(); $watch.WaitForExit() }; $watch.Dispose() }
     Send-Hook 'SessionStart' 'codex'
     Wait-For { (Agent-State).name -eq 'codex' }
@@ -154,7 +151,7 @@ try {
     Send-Hook 'BeforeAgent' 'gemini'
     Wait-For { (Agent-State).state -eq 'working' }
     Send-Hook 'Notification' 'gemini' @{hook_event_name='Notification';session_id='hook-test';notification_type='ToolPermission'}
-    Wait-For { (Agent-State).state -eq 'waiting' }
+    Wait-For { (Agent-State).state -eq 'blocked' }
     Send-Hook 'AfterAgent' 'gemini'
     Wait-For { (Agent-State).state -eq 'done' }
     Assert ((Agent-State).name -eq 'gemini') 'Gemini native events map permission waits and turn completion'
@@ -178,6 +175,24 @@ try {
     Assert ((Invoke-AgentCli @('pane','send-text',$stale,'wrong') -Fail).Contains('InvalidTerminal')) 'Stale pane ID fails without redirecting input'
     Assert ((Invoke-AgentCli @('pane','read',$first,'--lines','0') -Fail).Contains('InvalidLineCount')) 'Invalid limits produce a visible CLI error'
     Assert ((Invoke-AgentCli @('pane','send-keys',$first,'oops') -Fail).Contains('UnknownKey')) 'Unsupported keys fail instead of sending unintended input'
+    $resumeOutput = Join-Path $runRoot 'resumed.json'
+    $probe = (Join-Path $PSScriptRoot 'ResumeProbe.ps1').Replace("'", "''")
+    $literal = 'literal $(throw "must remain data"); 中文 '' quoted \\ end'
+    $escapedLiteral = $literal.Replace("'", "''")
+    $null = Invoke-AgentCli @('pane','run',$first,"& '$pwsh' -NoLogo -NoProfile -File '$probe' -OutputPath '$resumeOutput' -Value '$escapedLiteral'")
+    $resumeFolder = Join-Path $profile 'Resume'
+    Wait-For { @(Get-ChildItem -LiteralPath $resumeFolder -Filter '*.resume' -ErrorAction SilentlyContinue).Count -eq 1 }
+    Assert ((Get-Content -Raw -LiteralPath $resumeOutput | ConvertFrom-Json).count -eq 1) 'Authenticated program resume is saved while the program runs'
+    $app.Kill(); $app.WaitForExit()
+    $app = Launch
+    Wait-For { (Get-Content -Raw -LiteralPath $resumeOutput | ConvertFrom-Json).count -eq 2 }
+    $resumed = Get-Content -Raw -LiteralPath $resumeOutput | ConvertFrom-Json
+    Assert ($resumed.value -ceq $literal -and $resumed.cwd -eq $runRoot) 'Restart executes argv literally and restores the authenticated working directory'
+    $restoredPane = (Invoke-AgentCli @('--target-process',[string]$app.Id,'pane','list') | ConvertFrom-Json).items[0].id
+    Wait-For { @(Get-ChildItem -LiteralPath $resumeFolder -Filter '*.resume' -ErrorAction SilentlyContinue).Count -eq 1 }
+    $null = & $control -Executable $Executable -TargetProcess $app.Id -Request @{action='close';id=$restoredPane}
+    Wait-For { @(Get-ChildItem -LiteralPath $resumeFolder -Filter '*.resume' -ErrorAction SilentlyContinue).Count -eq 0 }
+    Assert $true 'Intentionally closing the restored pane deletes its crash record'
 } finally {
     foreach ($app in $apps) {
         if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }

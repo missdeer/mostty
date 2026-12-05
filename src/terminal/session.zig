@@ -26,6 +26,15 @@ const StreamHandler = struct {
     terminal: *Terminal,
     inner: VtHandler,
 
+    pub fn programReport(self: *StreamHandler, is_resume: bool, body: []const u8) void {
+        const session = sessionFromEffectHandler(&self.inner);
+        if (is_resume) {
+            if (session.hooks.resume_report) |callback| callback(session.hooks.context, body);
+        } else if (std.mem.eql(u8, body, "?")) {
+            onWritePty(&self.inner, "\x1b]7501;?\x1b\\");
+        } else if (session.hooks.status_report) |callback| callback(session.hooks.context, body);
+    }
+
     pub fn deinit(self: *StreamHandler) void {
         self.inner.deinit();
     }
@@ -34,10 +43,18 @@ const StreamHandler = struct {
         // Both native hosts still encode legacy key events, including releases.
         // Do not advertise or negotiate a keyboard protocol they cannot honor.
         switch (action) {
+            .full_reset => self.resetStatus(true),
+            .semantic_prompt => {
+                if (value.action == .fresh_line_new_prompt) self.resetStatus(false);
+            },
             .kitty_keyboard_query, .kitty_keyboard_push, .kitty_keyboard_pop, .kitty_keyboard_set, .kitty_keyboard_set_or, .kitty_keyboard_set_not => return,
             else => {},
         }
         self.inner.vt(action, value);
+    }
+    fn resetStatus(self: *StreamHandler, full: bool) void {
+        const session = sessionFromEffectHandler(&self.inner);
+        if (session.hooks.status_reset) |callback| callback(session.hooks.context, full);
     }
 };
 
@@ -49,6 +66,9 @@ pub const Hooks = struct {
     write_pty: ?*const fn (*anyopaque, []const u8) void = null,
     clipboard_write: ?*const fn (*anyopaque, vt.clipboard.Write) void = null,
     size: ?*const fn (*anyopaque, *vt.Terminal) SizeResponse = null,
+    resume_report: ?*const fn (*anyopaque, []const u8) void = null,
+    status_report: ?*const fn (*anyopaque, []const u8) void = null,
+    status_reset: ?*const fn (*anyopaque, bool) void = null,
 };
 
 pub const Options = struct {
@@ -58,6 +78,7 @@ pub const Options = struct {
     cols: u16,
     rows: u16,
     hooks: Hooks,
+    agent_id: []const u8 = "",
     images_enabled: bool = true,
     scrollback_limit_bytes: usize = DEFAULT_SCROLLBACK_BYTES,
     image_storage_limit_bytes: usize = DEFAULT_IMAGE_STORAGE_BYTES,
@@ -70,9 +91,12 @@ hooks: Hooks,
 images: InlineImages,
 image_storage_limit_bytes: usize,
 scrollback_limit_bytes: usize = DEFAULT_SCROLLBACK_BYTES,
+agent_id: []const u8 = "",
 
 pub fn init(self: *Session, options: Options) !void {
     self.terminal_allocator = options.terminal_allocator;
+    self.agent_id = try options.terminal_allocator.dupe(u8, options.agent_id);
+    errdefer options.terminal_allocator.free(self.agent_id);
 
     self.term = try options.terminal_allocator.create(vt.Terminal);
     errdefer options.terminal_allocator.destroy(self.term);
@@ -108,6 +132,7 @@ pub fn init(self: *Session, options: Options) !void {
 }
 
 pub fn deinit(self: *Session) void {
+    self.terminal_allocator.free(self.agent_id);
     self.images.deinit();
     self.stream.deinit();
     self.term.deinit(self.terminal_allocator);
@@ -219,6 +244,55 @@ fn onTitleChanged(handler: *vt.TerminalStream.Handler) void {
     const self = sessionFromEffectHandler(handler);
     const callback = self.hooks.title_changed orelse return;
     callback(self.hooks.context, self.term);
+}
+
+test "program OSCs survive fragmented feeds with images disabled and preserve literal screen text" {
+    _ = @import("program_resume.zig");
+    const Capture = struct {
+        reports: usize = 0,
+        resumes: usize = 0,
+        resets: usize = 0,
+        replies: usize = 0,
+        fn status(context: *anyopaque, body: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(std.mem.eql(u8, body, "state=working:app=tool"));
+            self.reports += 1;
+        }
+        fn restored(context: *anyopaque, body: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(std.mem.eql(u8, body, "signed-body"));
+            self.resumes += 1;
+        }
+        fn reset(context: *anyopaque, _: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.resets += 1;
+        }
+        fn reply(context: *anyopaque, body: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(std.mem.eql(u8, body, "\x1b]7501;?\x1b\\"));
+            self.replies += 1;
+        }
+    };
+    const bytes = "\x1b]7501;state=working:app=tool\x1b\\\x1b]7501;?\x07\x1b]7577;signed-body\x07\x1b]7501;aborted\x18\x1b[!p\x1b]133;A\x07hello";
+    for (1..8) |chunk| {
+        var capture: Capture = .{};
+        var session: Session = undefined;
+        try session.init(.{ .io = std.testing.io, .terminal_allocator = std.testing.allocator, .stream_allocator = std.testing.allocator, .cols = 20, .rows = 2, .images_enabled = false, .hooks = .{ .context = &capture, .status_report = Capture.status, .resume_report = Capture.restored, .status_reset = Capture.reset, .write_pty = Capture.reply } });
+        defer session.deinit();
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            const end = @min(offset + chunk, bytes.len);
+            session.feed(bytes[offset..end]);
+            offset = end;
+        }
+        try std.testing.expectEqual(@as(usize, 1), capture.reports);
+        try std.testing.expectEqual(@as(usize, 1), capture.resumes);
+        try std.testing.expectEqual(@as(usize, 1), capture.resets);
+        try std.testing.expectEqual(@as(usize, 1), capture.replies);
+        const text = try session.term.plainString(std.testing.allocator);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings("hello", text);
+    }
 }
 
 fn onWritePty(handler: *vt.TerminalStream.Handler, data: []const u8) void {

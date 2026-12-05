@@ -52,7 +52,13 @@ pub fn onCreate(hwnd: win32.HWND, _: win32.WPARAM, _: win32.LPARAM) ?win32.LRESU
         window.active_theme_name = gpa.dupe(u8, name) catch null;
     }
     tooltip.create(window);
-    tab_mgmt.newTab(window);
+    const restore = @import("../../program_restore.zig");
+    restore.load();
+    for (restore.pending) |record| {
+        restore.selected = record;
+        tab_mgmt.newTab(window);
+    }
+    if (window.panes.items.len == 0) tab_mgmt.newTab(window);
     // WM_CREATE failure destroys the native window instead of publishing an
     // input surface whose mandatory first session never started.
     if (window.panes.items.len == 0) return -1;
@@ -69,6 +75,7 @@ pub fn onClose(_: win32.HWND, _: win32.WPARAM, _: win32.LPARAM) ?win32.LRESULT {
             win32.L("Close window and all tabs?"),
             win32.L("Mostty"),
         )) return 0;
+        @import("../../program_restore.zig").preserving = true;
         tab_mgmt.destroyAllTabs(window);
         _ = win32.KillTimer(window.hwnd, types.TIMER_PANE_TRIM);
         win32.PostQuitMessage(0);
@@ -79,6 +86,7 @@ pub fn onClose(_: win32.HWND, _: win32.WPARAM, _: win32.LPARAM) ?win32.LRESULT {
 }
 
 pub fn onDestroy(hwnd: win32.HWND, _: win32.WPARAM, _: win32.LPARAM) ?win32.LRESULT {
+    @import("../../program_restore.zig").preserving = true;
     if (global.window) |*window| {
         // Paired with the registration in onCreate. Best-effort; if it failed
         // at register time the unregister is a harmless no-op.

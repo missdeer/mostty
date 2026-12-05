@@ -7,6 +7,7 @@ const Config = @import("../config.zig");
 const TerminalSession = @import("../terminal/session.zig");
 const WriteQueue = @import("../terminal/write_queue.zig");
 const ShellIntegration = @import("shell_integration.zig");
+const Restore = @import("../program_restore.zig");
 
 const c = std.c;
 const posix = std.posix;
@@ -55,6 +56,7 @@ pub const Options = struct {
     shell_integration: bool = false,
     integration_resources: ?[]const u8 = null,
     hooks: ?Hooks = null,
+    agent_id: []const u8 = "",
     images_enabled: bool = true,
     scrollback_limit_bytes: usize = TerminalSession.DEFAULT_SCROLLBACK_BYTES,
     image_storage_limit_bytes: usize = TerminalSession.DEFAULT_IMAGE_STORAGE_BYTES,
@@ -67,6 +69,7 @@ master_fd: c.fd_t,
 child_pid: ?c.pid_t,
 hooks: ?Hooks,
 writer: WriteQueue,
+program_restore: ?Restore.Pane = null,
 
 pub fn init(self: *PtySession, options: Options) !void {
     if (options.cols == 0 or options.rows == 0) return error.InvalidSize;
@@ -78,6 +81,7 @@ pub fn init(self: *PtySession, options: Options) !void {
         .child_pid = null,
         .hooks = options.hooks,
         .writer = .{ .allocator = std.heap.smp_allocator, .io = options.io, .context = self, .write = writeTransport },
+        .program_restore = Restore.Pane.create(),
     };
     try self.terminal.init(.{
         .io = options.io,
@@ -85,11 +89,15 @@ pub fn init(self: *PtySession, options: Options) !void {
         .stream_allocator = options.stream_allocator,
         .cols = options.cols,
         .rows = options.rows,
+        .agent_id = options.agent_id,
         .images_enabled = options.images_enabled,
         .scrollback_limit_bytes = options.scrollback_limit_bytes,
         .image_storage_limit_bytes = options.image_storage_limit_bytes,
         .hooks = .{
             .context = self,
+            .status_report = onStatus,
+            .status_reset = onStatusReset,
+            .resume_report = onResume,
             .title_changed = onTitleChanged,
             .write_pty = onWritePty,
             .clipboard_write = onClipboardWrite,
@@ -111,7 +119,26 @@ pub fn init(self: *PtySession, options: Options) !void {
     else
         null;
     const launch = try ShellIntegration.prepare(env_allocator, shell, options.command, options.env, resources);
-    const environment = try childEnvironment(env_allocator, launch.env);
+    const env = try env_allocator.alloc(Config.EnvEntry, launch.env.len + 1);
+    @memcpy(env[0..launch.env.len], launch.env);
+    env[launch.env.len] = .{ .name = "OSC7577_TOKEN", .value = if (self.program_restore) |*p| &p.token else "" };
+    const environment = try childEnvironment(env_allocator, env);
+    const restoring = Restore.selected;
+    Restore.selected = null;
+    var executable = shell;
+    var arguments = launch.argv;
+    var directory = options.working_directory;
+    if (restoring) |record| {
+        arguments = try env_allocator.allocSentinel(?[*:0]const u8, record.argv.len, null);
+        for (record.argv, 0..) |arg, index| arguments[index] = (try env_allocator.dupeSentinel(u8, arg, 0)).ptr;
+        executable = try resolveExecutable(env_allocator, record.argv[0]);
+        if (record.cwd) |path| {
+            // A reported directory is mandatory; do not fall back to a different one.
+            var dir = try std.Io.Dir.openDirAbsolute(options.io, path, .{});
+            dir.close(options.io);
+            directory = try env_allocator.dupeSentinel(u8, path, 0);
+        }
+    }
 
     var exec_pipe = try createExecPipe();
     errdefer closeFd(exec_pipe[0]);
@@ -129,7 +156,7 @@ pub fn init(self: *PtySession, options: Options) !void {
 
     if (pid == 0) {
         closeFd(exec_pipe[0]);
-        execShell(shell, launch.argv.ptr, options.working_directory, environment.ptr, exec_pipe[1]);
+        execShell(executable, arguments.ptr, directory, environment.ptr, exec_pipe[1], restoring != null and restoring.?.cwd != null);
     }
 
     closeFd(exec_pipe[1]);
@@ -164,6 +191,7 @@ pub fn init(self: *PtySession, options: Options) !void {
 }
 
 pub fn deinit(self: *PtySession) void {
+    if (!Restore.preserving) if (self.program_restore) |*p| p.clear();
     self.writer.deinit();
     self.closeMaster();
     if (self.child_pid) |pid| {
@@ -174,6 +202,31 @@ pub fn deinit(self: *PtySession) void {
     }
     self.terminal.deinit();
     self.* = undefined;
+}
+
+fn onStatus(context: *anyopaque, body: []const u8) void {
+    const self: *PtySession = @ptrCast(@alignCast(context));
+    if (self.terminal.agent_id.len == 0) return;
+    @import("../agent_state.zig").store.statusReport(std.heap.page_allocator, self.terminal.agent_id, body) catch |err| std.log.warn("status rejected: {t}", .{err});
+}
+fn onStatusReset(context: *anyopaque, full: bool) void {
+    const self: *PtySession = @ptrCast(@alignCast(context));
+    @import("../agent_state.zig").store.resetStatus(self.terminal.agent_id, full);
+}
+fn onResume(context: *anyopaque, body: []const u8) void {
+    const self: *PtySession = @ptrCast(@alignCast(context));
+    if (self.program_restore) |*p| p.report(body);
+}
+fn resolveExecutable(allocator: std.mem.Allocator, executable: []const u8) ![:0]const u8 {
+    if (Restore.Protocol.absolute(executable)) return allocator.dupeSentinel(u8, executable, 0);
+    const path = if (c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    var entries = std.mem.splitScalar(u8, path, ':');
+    while (entries.next()) |entry| {
+        const candidate = try std.fs.path.join(allocator, &.{ entry, executable });
+        const terminated = try allocator.dupeSentinel(u8, candidate, 0);
+        if (c.access(terminated.ptr, 1) == 0) return terminated;
+    }
+    return error.ResumeExecutableNotFound;
 }
 
 pub fn write(self: *PtySession, bytes: []const u8) !void {
@@ -340,6 +393,7 @@ fn childEnvironment(
         // but the last: emitting both would leave the winner up to the child's
         // libc, where Windows already defines it as last-one-wins.
         if (hasOverride(overrides[position + 1 ..], override.name)) continue;
+        if (std.mem.eql(u8, override.name, "OSC7577_TOKEN") and override.value.len == 0) continue;
         const joined = try std.fmt.allocPrintSentinel(
             allocator,
             "{s}={s}",
@@ -357,6 +411,15 @@ fn childEnvironment(
 fn entryName(entry: []const u8) []const u8 {
     const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return entry;
     return entry[0..eq];
+}
+
+test "disabled resume omits the token even when an earlier override supplied it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const env = try childEnvironment(arena.allocator(), &.{ .{ .name = "OSC7577_TOKEN", .value = "old" }, .{ .name = "OSC7577_TOKEN", .value = "" } });
+    for (env) |entry| if (entry) |value| {
+        try std.testing.expect(!std.mem.eql(u8, entryName(std.mem.span(value)), "OSC7577_TOKEN"));
+    };
 }
 
 fn hasOverride(overrides: []const Config.EnvEntry, name: []const u8) bool {
@@ -384,13 +447,13 @@ fn execShell(
     working_directory: ?[:0]const u8,
     environment: [*:null]const ?[*:0]const u8,
     error_fd: c.fd_t,
+    strict_directory: bool,
 ) noreturn {
     // Best-effort: a missing/invalid configured directory must not stop the
     // tab from opening, so on failure we fall through to the inherited CWD.
-    if (working_directory) |dir| _ = c.chdir(dir.ptr);
-
-    _ = c.execve(shell.ptr, argv, environment);
-    var exec_errno: c_int = @intFromEnum(posix.errno(-1));
+    const changed = if (working_directory) |dir| c.chdir(dir.ptr) == 0 else true;
+    if (changed or !strict_directory) _ = c.execve(shell.ptr, argv, environment);
+    var exec_errno: c_int = @backingInt(posix.errno(-1));
     _ = c.write(error_fd, @ptrCast(&exec_errno), @sizeOf(c_int));
     c._exit(127);
 }

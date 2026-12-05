@@ -6,6 +6,7 @@ automation transport. Start the application normally before using these commands
 
 Agent lifecycle reporting and event subscriptions are covered in the
 [hook deployment guide](agent-hooks.md).
+Generic status and crash recovery use [OSC 7501 and OSC 7577](program-protocols.md).
 
 ```text
 Mostty tab list

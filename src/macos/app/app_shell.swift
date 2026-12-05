@@ -148,7 +148,9 @@ final class AppModel {
 
     init() {
         refreshMenus()
-        newTab()
+        let count = mostty_resume_count()
+        if count == 0 { newTab() }
+        else { for index in 0..<count { newTab(resumeIndex: index) } }
         configWatcher = ConfigWatcher { [weak self] in self?.reloadConfig() }
     }
 
@@ -278,7 +280,7 @@ final class AppModel {
         window.delegate = windowDelegate
     }
 
-    func newTab(launcher: TerminalLauncher? = nil) {
+    func newTab(launcher: TerminalLauncher? = nil, resumeIndex: Int? = nil) {
         let launcher = inheritingDirectory(launcher)
         guard let id = nextPaneID(), let item = TabItem(first: id) else {
             showError("Unable to Open Tab", detail: "The terminal layout could not be created.")
@@ -286,6 +288,7 @@ final class AppModel {
         }
         item.model = self
         configure(item.panes[0], in: item, launcher: launcher)
+        item.panes[0].view.resumeIndex = resumeIndex
         tabs.append(item)
         selectedID = item.id
     }
@@ -460,6 +463,7 @@ final class TerminalWindowDelegate: NSObject, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard let model = model, model.confirmClose(model.tabs) else { return false }
         guard original?.windowShouldClose?(sender) ?? true else { return false }
+        mostty_resume_preserve()
         model.shutdownAll()
         return true
     }
@@ -1009,7 +1013,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         AppModel.shared.confirmClose(AppModel.shared.tabs) ? .terminateNow : .terminateCancel
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ notification: Notification) { AppModel.shared.shutdownAll() }
+    func applicationWillTerminate(_ notification: Notification) {
+        mostty_resume_preserve()
+        AppModel.shared.shutdownAll()
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         installMenus()

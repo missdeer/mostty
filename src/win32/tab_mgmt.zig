@@ -14,6 +14,7 @@ const tooltip = @import("tooltip.zig");
 const types = @import("types.zig");
 const util = @import("util.zig");
 const shell_integration = @import("shell_integration.zig");
+const Restore = @import("../program_restore.zig");
 const window_geom = @import("window_geom.zig");
 
 const ChildProcess = cp_mod.ChildProcess;
@@ -89,6 +90,19 @@ fn onWritePty(context: *anyopaque, data: []const u8) void {
         "write_pty failed (tab {}): {s}",
         .{ tab.id, @errorName(e) },
     );
+}
+
+fn onStatus(context: *anyopaque, body: []const u8) void {
+    const pane: *Tab = @ptrCast(@alignCast(context));
+    @import("../agent_state.zig").store.statusReport(global.gpa.allocator(), pane.session.agent_id, body) catch |err| std.log.warn("status rejected: {t}", .{err});
+}
+fn onStatusReset(context: *anyopaque, full: bool) void {
+    const pane: *Tab = @ptrCast(@alignCast(context));
+    @import("../agent_state.zig").store.resetStatus(pane.session.agent_id, full);
+}
+fn onResume(context: *anyopaque, body: []const u8) void {
+    const pane: *Tab = @ptrCast(@alignCast(context));
+    if (pane.program_restore) |*record| record.report(body);
 }
 
 fn onClipboardWrite(context: *anyopaque, request: vt.clipboard.Write) void {
@@ -209,10 +223,19 @@ fn createPane(window: *Window, owner: *state.Tab, id: types.TabId, launcher: ?*c
     const a = arena.allocator();
     const agent_id = @import("automation.zig").paneId(a, id) catch |e| util.oom(e);
     const launch = shell_integration.prepare(a, if (launcher) |l| l.command_line else "C:\\Windows\\System32\\cmd.exe", global.config.env, global.config.shell_integration) catch |e| util.oom(e);
-    const env = a.alloc(Config.EnvEntry, launch.env.len + 1) catch |e| util.oom(e);
+    tab.program_restore = Restore.Pane.create();
+    const env = a.alloc(Config.EnvEntry, launch.env.len + 2) catch |e| util.oom(e);
     @memcpy(env[0..launch.env.len], launch.env);
     env[launch.env.len] = .{ .name = "MOSTTY_PANE_ID", .value = agent_id };
-    const command_line = util.utf16ZAllocMut(a, launch.command) catch |e| util.oom(e);
+    env[launch.env.len + 1] = .{ .name = "OSC7577_TOKEN", .value = if (tab.program_restore) |*p| &p.token else "" };
+    const restoring = Restore.selected;
+    Restore.selected = null;
+    var line: std.ArrayList(u8) = .empty;
+    if (restoring) |r| for (r.argv, 0..) |arg, index| {
+        if (index > 0) line.append(a, ' ') catch |e| util.oom(e);
+        line.appendSlice(a, shell_integration.quote(a, arg) catch |e| util.oom(e)) catch |e| util.oom(e);
+    };
+    const command_line = util.utf16ZAllocMut(a, if (restoring != null) line.items else launch.command) catch |e| util.oom(e);
     var working_directory: ?[*:0]const u16 = null;
     if (launcher) |L| {
         if (L.working_directory.len > 0) {
@@ -228,6 +251,9 @@ fn createPane(window: *Window, owner: *state.Tab, id: types.TabId, launcher: ?*c
         }
     }
 
+    if (restoring) |r| if (r.cwd) |dir| {
+        working_directory = util.utf16ZAllocConst(a, dir) catch |e| util.oom(e);
+    };
     var err: Error = undefined;
     tab.child_process = ChildProcess.startConPtyWin32(
         &err,
@@ -247,8 +273,8 @@ fn createPane(window: *Window, owner: *state.Tab, id: types.TabId, launcher: ?*c
         // surface and abandon this tab rather than crashing the whole app.
         // The fallback cmd.exe path (launcher == null) still panics on failure
         // because that's a system-level problem.
-        if (launcher != null) {
-            std.log.err("launcher '{s}' failed to start: {f}", .{ launcher.?.label, err });
+        if (launcher != null or restoring != null) {
+            std.log.err("launcher '{s}' failed to start: {f}", .{ if (launcher) |l| l.label else "resume", err });
             tab.pty_ring.deinit(global.gpa.allocator());
             global.gpa.allocator().destroy(tab);
             return null;
@@ -262,6 +288,7 @@ fn createPane(window: *Window, owner: *state.Tab, id: types.TabId, launcher: ?*c
         .stream_allocator = global.gpa.allocator(),
         .cols = cell_count.col,
         .rows = cell_count.row,
+        .agent_id = agent_id,
         .images_enabled = global.config.images_enabled,
         .scrollback_limit_bytes = global.config.scrollback_limit_bytes,
         .image_storage_limit_bytes = global.config.image_storage_limit_bytes,
@@ -271,6 +298,9 @@ fn createPane(window: *Window, owner: *state.Tab, id: types.TabId, launcher: ?*c
             .write_pty = onWritePty,
             .clipboard_write = onClipboardWrite,
             .size = onSize,
+            .status_report = onStatus,
+            .status_reset = onStatusReset,
+            .resume_report = onResume,
         },
     }) catch |e| std.debug.panic("TerminalSession.init: {}", .{e});
     tab.term = tab.session.term;
@@ -374,6 +404,7 @@ pub fn destroyPane(window: *Window, pane: *Tab) void {
 }
 
 fn releasePane(window: *Window, tab: *Tab) void {
+    if (!Restore.preserving) if (tab.program_restore) |*p| p.clear();
     const agent_id = @import("automation.zig").paneId(global.gpa.allocator(), tab.id) catch |e| util.oom(e);
     defer global.gpa.allocator().free(agent_id);
     @import("../agent_state.zig").store.remove(agent_id);
