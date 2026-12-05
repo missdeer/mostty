@@ -31,6 +31,8 @@ See [Configuration](configurations.md) for syntax, examples, defaults, and the f
 
 Uses DirectWrite for text and supports Direct3D 11, Direct3D 12, OpenGL 4.6, and Vulkan renderers. Direct3D 11 remains the default validated backend; the other backends are explicit research options. Compiles to a single native executable.
 
+On panic, Mostty attempts to save a minidump under `%LOCALAPPDATA%\Mostty\crashes` before showing the crash dialog. The dump includes the panic message and stack trace; the dialog reports the saved path or a save failure. Keep the matching executable and PDB for analysis. Dumps contain process memory.
+
 <img alt="WindowsScreenshot" src="screenshot.png" />
 
 #### Renderer backends

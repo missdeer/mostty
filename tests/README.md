@@ -30,6 +30,7 @@ is replaced by a Linux mechanism test.
 | Vulkan report/recovery contract | `pwsh -File tools/vulkan-acceptance.ps1 self-test` | Windows inventory |
 | CI baseline result contract | `pwsh -File tools/ci-result-test.ps1` | Windows inventory; validates pass/fail/blocked mappings and rejects missing/mismatched evidence |
 | First launcher failure | `pwsh -File tools/startup-failure.ps1` | Windows GUI inventory |
+| Panic dump before dialog | `pwsh -File tools/panic-dump-test.ps1 -Executable zig-out/bin/Mostty.exe` | Manual Windows check; requires x64 cdb and matching PDB; isolated profile, verifies saved panic/thread context and save-failure reporting |
 | D3D11 pane acceptance | `pwsh -File tools/pane-acceptance.ps1` | Windows GUI; invoked by matrix |
 | Research backend acceptance | `pwsh -File tools/pane-backend-acceptance.ps1 -Renderer <backend>` | Windows GUI + matching drivers; invoked for all five variants by matrix |
 | Six backend matrix | `pwsh -File tools/pane-matrix-acceptance.ps1` | Windows GUI, shader SDKs, jq, Python for existing probe helpers; `-Zig` overrides executable, `-SkipBuild` reuses built binary |
