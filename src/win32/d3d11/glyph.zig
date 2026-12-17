@@ -306,20 +306,65 @@ pub fn generateRun(
     if (text.len < 2 or text.len > max_ligature_run_cells) return null;
     if (!self.font_service.glyph_worker_started) return null;
 
+    var pending: [max_ligature_run_cells]RunPending = undefined;
+    const key = GlyphIndexCache.Key.initRun(text, 0, style);
+    const reserved = reserveRun(self, cache, tex_cell_count, key, &pending) orelse return null;
+    const missing = pending[0..reserved.pending_count];
+    if (missing.len == 0 or submitRunRasterJob(self, text, style, missing)) return reserved.run;
+    rollbackRunReservations(cache, missing);
+    return null;
+}
+
+/// Shape the entire group before slicing it into atlas cells. The same
+/// sequence can occupy different widths depending on adjacent spaces.
+pub fn generateCircledRun(
+    self: anytype,
+    cache: *GlyphIndexCache,
+    tex_cell_count: CellXY,
+    text: []const u21,
+    span: u8,
+    style: GlyphIndexCache.Style,
+) ?RunGlyphs {
+    const cs = self.font_service.cell_size_xy;
+    if (text.len == 0 or text.len >= span or span > max_ligature_run_cells or span > tex_cell_count.x) return null;
+    var key = GlyphIndexCache.Key.init(text[0], text[1..], .single, style);
+    key.run_len = span;
+    var pending: [max_ligature_run_cells]RunPending = undefined;
+    var reserved = reserveRun(self, cache, tex_cell_count, key, &pending) orelse return null;
+    if (reserved.pending_count == 0) return reserved.run;
+
+    const missing = pending[0..reserved.pending_count];
+    const result = rasterSyncToCpu(self, text[0], text[1..], style, .{ .circled = span }) orelse {
+        rollbackRunReservations(cache, missing);
+        return null;
+    };
+    defer result.deinit(sync_raster_allocator);
+    for (missing) |slot| {
+        const dst = slotCoord(cs, slot.index, tex_cell_count);
+        self.atlasWriteCpu(dst, cs, result.bytes.ptr + @as(usize, slot.offset) * cs.x * 4, result.w * 4);
+        std.debug.assert(cache.markReady(slot.index, slot.slot_gen, slot.key));
+        reserved.run.glyphs[slot.offset] = slot.index;
+    }
+    return reserved.run;
+}
+
+fn reserveRun(
+    self: anytype,
+    cache: *GlyphIndexCache,
+    tex_cell_count: CellXY,
+    run_key: GlyphIndexCache.Key,
+    pending: *[max_ligature_run_cells]RunPending,
+) ?struct { run: RunGlyphs, pending_count: usize } {
     const arena = self.glyph_cache_allocator;
     const blank = blankGlyphSlot(self, cache, tex_cell_count);
     var out: RunGlyphs = .{
         .glyphs = undefined,
-        .len = @intCast(text.len),
+        .len = run_key.run_len,
     };
-    @memset(out.glyphs[0..text.len], blank);
+    @memset(out.glyphs[0..out.len], blank);
 
-    var pending: [max_ligature_run_cells]RunPending = undefined;
     var pending_count: usize = 0;
-    var saw_new = false;
-
-    const run_key = GlyphIndexCache.Key.initRun(text, 0, style);
-    for (text, 0..) |_, i| {
+    for (0..out.len) |i| {
         const offset: u8 = @intCast(i);
         const key = run_key.atRunOffset(offset);
         const res = cache.reserve(arena, key) catch com.oom(error.OutOfMemory);
@@ -327,7 +372,6 @@ pub fn generateRun(
             .ready => |idx| out.glyphs[i] = idx,
             .already_pending => {},
             .newly_reserved_pending => |r| {
-                saw_new = true;
                 pending[pending_count] = .{
                     .index = r.index,
                     .slot_gen = r.slot_gen,
@@ -343,13 +387,7 @@ pub fn generateRun(
         }
     }
 
-    if (!saw_new) return out;
-
-    if (submitRunRasterJob(self, text, style, pending[0..pending_count])) {
-        return out;
-    }
-    rollbackRunReservations(cache, pending[0..pending_count]);
-    return null;
+    return .{ .run = out, .pending_count = pending_count };
 }
 
 fn rollbackRunReservations(cache: *GlyphIndexCache, pending: []const RunPending) void {
@@ -766,51 +804,7 @@ fn renderGlyphToStaging(
         // antialiasing has no subpixel directionality.
         staging.render_target.SetTextAntialiasMode(.GRAYSCALE);
 
-        // Three anchor strategies, chosen by glyph context:
-        //   ambiguous symbol  → center anchor (cell centre stays fixed
-        //     so round shapes like ● stay visually centered)
-        //   single, non-ambiguous → horizontal-only (m22 = 1, dy = 0)
-        //     preserves vertical fill so non-sprite tile-design glyphs
-        //     (rare math / line-drawing chars outside the sprite face)
-        //     still touch the top and bottom of the cell.
-        //   wide, non-ambiguous → uniform + baseline anchor (CJK /
-        //     emoji) so the scaled glyph shares a baseline with
-        //     un-scaled Latin in adjacent cells.
-        const scale_mat: win32.D2D_MATRIX_3X2_F = if (is_ambiguous_symbol) blk: {
-            const cx = target_width / 2.0;
-            const cy = cs_y_f / 2.0;
-            break :blk .{ .Anonymous = .{ .Anonymous1 = .{
-                .m11 = scale,
-                .m12 = 0,
-                .m21 = 0,
-                .m22 = scale,
-                .dx = cx * (1.0 - scale),
-                .dy = cy * (1.0 - scale),
-            } } };
-        } else if (!is_wide) .{
-            .Anonymous = .{ .Anonymous1 = .{
-                .m11 = scale,
-                .m12 = 0,
-                .m21 = 0,
-                .m22 = 1,
-                .dx = 0,
-                .dy = 0,
-            } },
-        } else blk: {
-            var lm: [1]win32.DWRITE_LINE_METRICS = undefined;
-            var line_count: u32 = 0;
-            const lhr = layout.GetLineMetrics(&lm, 1, &line_count);
-            if (lhr < 0) com.fatalHr("GetLineMetrics", lhr);
-            const baseline: f32 = if (line_count >= 1) lm[0].baseline else 0;
-            break :blk .{ .Anonymous = .{ .Anonymous1 = .{
-                .m11 = scale,
-                .m12 = 0,
-                .m21 = 0,
-                .m22 = scale,
-                .dx = 0,
-                .dy = baseline * (1.0 - scale),
-            } } };
-        };
+        const scale_mat = font.glyphTransform(scale, target_width, cs_y_f, is_ambiguous_symbol, if (is_wide) layout else null);
         staging.render_target.SetTransform(&scale_mat);
     }
 
@@ -867,7 +861,7 @@ fn rasterSyncToAtlas(
         },
         .cpu_pixels => {
             const cs = self.font_service.cell_size_xy;
-            const result = rasterSyncToCpu(self, codepoint, grapheme, style, false) orelse {
+            const result = rasterSyncToCpu(self, codepoint, grapheme, style, .single) orelse {
                 // Blank the slot but report failure. Leaving the evicted
                 // occupant's pixels would render a plausible-looking wrong
                 // character, yet marking the slot ready would cache the blank
@@ -908,7 +902,7 @@ fn rasterSyncPairToAtlas(
         .cpu_pixels => {
             const cs = self.font_service.cell_size_xy;
             const pitch: u32 = @as(u32, cs.x) * 2 * 4;
-            const result = rasterSyncToCpu(self, codepoint, grapheme, style, true);
+            const result = rasterSyncToCpu(self, codepoint, grapheme, style, .wide);
             if (result == null or result.?.failed) {
                 if (result) |r| r.deinit(sync_raster_allocator);
                 if (left_index) |i| self.atlasClear(slotCoord(cs, i, tex_cell_count));
@@ -939,7 +933,7 @@ fn rasterSyncToCpu(
     codepoint: u21,
     grapheme: []const u21,
     style: GlyphIndexCache.Style,
-    is_wide: bool,
+    span: union(enum) { single, wide, circled: u8 },
 ) ?*glyph_worker.RasterResult {
     const fs = self.font_service;
     var job: glyph_worker.RasterJob = .{
@@ -952,9 +946,10 @@ fn rasterSyncToCpu(
         .grapheme = @constCast(grapheme),
         .run_text = &.{},
         .run_slot_count = 0,
-        .is_wide = is_wide,
+        .is_wide = span == .wide,
+        .circled_cells = if (span == .circled) span.circled else 0,
         .is_color = emoji.isColorGlyphRun(codepoint, grapheme),
-        .is_ambiguous = sprite.isAmbiguousOverflow(codepoint),
+        .is_ambiguous = span == .circled or sprite.isAmbiguousOverflow(codepoint),
         .slot = 0,
         .slot_gen = 0,
         .cache_gen = self.cache_gen,

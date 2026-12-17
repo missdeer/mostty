@@ -40,6 +40,7 @@ pub const RasterJob = struct {
     run_slots: [max_run_cells]RunSlot = undefined,
     run_slot_count: u8 = 0,
     is_wide: bool,
+    circled_cells: u8 = 0,
     is_color: bool,
     is_ambiguous: bool,
     slot: u32,
@@ -448,7 +449,8 @@ fn rasterToWicBuffer(
     job: *RasterJob,
 ) ?*RasterResult {
     const cs = job.cs;
-    const target_w: u16 = if (job.is_wide) cs.x * @as(u16, 2) else cs.x;
+    const columns: u16 = if (job.is_wide) 2 else @max(1, job.circled_cells);
+    const target_w = cs.x * columns;
     const bmp_size: CellXY = .{ .x = target_w, .y = cs.y };
     const cached_slot = if (job.is_color) color_cached else mask_cached;
     const cached = ensureRt(cached_slot, d2d_factory, wic_factory, bmp_size, if (job.is_color) .color else .mask);
@@ -514,6 +516,12 @@ fn rasterToWicBuffer(
 
     const raw_scale: f32 = if (job.is_ambiguous) blk: {
         if (!ink_ok) break :blk 1.0;
+        if (job.circled_cells != 0) {
+            // Leave room for antialiasing beside the neighboring text.
+            const height = @min(job.text_format.GetFontSize(), cs_y_f - 2);
+            if (height > 0 and target_width > 2)
+                break :blk @min((target_width - 2) / ink_w, height / ink_h, SCALE_CAP);
+        }
         const sw = target_width / ink_w;
         const sh = cs_y_f / ink_h;
         break :blk @min(@min(sw, sh), SCALE_CAP);
@@ -552,41 +560,7 @@ fn rasterToWicBuffer(
     if (need_scale and !job.is_color) {
         cached.rt.SetTextAntialiasMode(.GRAYSCALE);
 
-        const scale_mat: win32.D2D_MATRIX_3X2_F = if (job.is_ambiguous) blk: {
-            const cx = target_width / 2.0;
-            const cy = cs_y_f / 2.0;
-            break :blk .{ .Anonymous = .{ .Anonymous1 = .{
-                .m11 = scale,
-                .m12 = 0,
-                .m21 = 0,
-                .m22 = scale,
-                .dx = cx * (1.0 - scale),
-                .dy = cy * (1.0 - scale),
-            } } };
-        } else if (!job.is_wide) .{
-            .Anonymous = .{ .Anonymous1 = .{
-                .m11 = scale,
-                .m12 = 0,
-                .m21 = 0,
-                .m22 = 1,
-                .dx = 0,
-                .dy = 0,
-            } },
-        } else blk: {
-            var lm: [1]win32.DWRITE_LINE_METRICS = undefined;
-            var line_count: u32 = 0;
-            const lhr = layout.GetLineMetrics(&lm, 1, &line_count);
-            if (lhr < 0) com.fatalHr("GetLineMetrics", lhr);
-            const baseline: f32 = if (line_count >= 1) lm[0].baseline else 0;
-            break :blk .{ .Anonymous = .{ .Anonymous1 = .{
-                .m11 = scale,
-                .m12 = 0,
-                .m21 = 0,
-                .m22 = scale,
-                .dx = 0,
-                .dy = baseline * (1.0 - scale),
-            } } };
-        };
+        const scale_mat = font.glyphTransform(scale, target_width, cs_y_f, job.is_ambiguous, if (job.is_wide) layout else null);
         cached.rt.SetTransform(&scale_mat);
     }
 

@@ -59,6 +59,61 @@ const HighlightRange = struct {
 };
 const SelRange = struct { sx: usize, ex: usize };
 
+fn isCircled(cell: vt.Cell) bool {
+    if (cell.wide != .narrow or cell.content_tag != .codepoint) return false;
+    return switch (cell.codepoint()) {
+        '①'...'⑳', 'Ⓐ'...'⓿', '❶'...'➓', '🄋', '🄌' => true,
+        else => false,
+    };
+}
+
+fn usableSpace(cell: vt.Cell, source: vt.Cell, default_bg: bool) bool {
+    return cell.wide == .narrow and cell.content_tag == .codepoint and
+        (cell.codepoint() == ' ' or cell.codepoint() == 0) and
+        (cell.style_id == source.style_id or (default_bg and cell.style_id == 0)) and !cell.hyperlink;
+}
+
+const CircledRun = struct { start: usize, end: usize, count: usize };
+
+fn circledRun(cells: []const vt.Cell, i: usize, default_bg: bool, cursor: ?usize, selection: ?SelRange) ?CircledRun {
+    if (i > 0 and isCircled(cells[i - 1])) return null;
+    const first = cells[i];
+    var end = i + 1;
+    while (end < cells.len and isCircled(cells[end])) : (end += 1) {
+        if (cells[end].style_id != first.style_id or cells[end].hyperlink) return null;
+    }
+    const count = end - i;
+    if (cursor) |x| if (x >= i and x < end) return null;
+    if (selection) |s| if (s.sx < end and s.ex >= i) return null;
+    // A space separating two groups belongs to the group on its left.
+    const left = i > 0 and cursor != i - 1 and (selection == null or selection.?.ex != i - 1) and
+        usableSpace(cells[i - 1], first, default_bg) and (i < 2 or !isCircled(cells[i - 2]));
+    const right = end < cells.len and cursor != end and (selection == null or selection.?.sx != end) and
+        usableSpace(cells[end], first, default_bg);
+    if (!left and !right) return null;
+    const start = i - @as(usize, @intFromBool(left));
+    end += @intFromBool(right);
+    if (end - start > glyph_mod.max_ligature_run_cells) return null;
+    return .{ .start = start, .end = end, .count = count };
+}
+
+test "circled numbers share adjacent blanks without moving text or covering the cursor and selection" {
+    const cell = vt.Cell.init;
+    var row = [_]vt.Cell{ cell(' '), cell('①'), cell('②'), cell('③'), cell(' '), cell('X') };
+    const group = circledRun(&row, 1, true, null, null).?;
+    try std.testing.expectEqual(CircledRun{ .start = 0, .end = 5, .count = 3 }, group);
+    try std.testing.expectEqual(@as(usize, 4), circledRun(&row, 1, true, 4, null).?.end);
+    try std.testing.expect(circledRun(&row, 1, true, 2, null) == null);
+    try std.testing.expect(circledRun(&row, 1, true, null, .{ .sx = 2, .ex = 3 }) == null);
+    try std.testing.expect(circledRun(row[1..4], 0, true, null, null) == null);
+    row[0].style_id = 1;
+    row[4] = cell('X');
+    try std.testing.expect(circledRun(&row, 1, true, null, null) == null);
+    row[2] = cell(' ');
+    try std.testing.expectEqual(CircledRun{ .start = 1, .end = 3, .count = 1 }, circledRun(&row, 1, true, null, null).?);
+    try std.testing.expect(circledRun(&row, 3, true, null, null) == null);
+}
+
 pub const BuildResult = struct {
     // Inclusive [min, max] over `screen_row` indices that produced an
     // UpdateSubresource this frame. null when no row changed — caller may
@@ -262,6 +317,24 @@ pub fn buildAndUpload(
                 col += 1;
                 cell_i += 1;
                 continue;
+            }
+
+            if (isCircled(cell) and !cell.hyperlink and visual.attrs == 0) {
+                const visible = page_cells[0..@min(page_cells.len, shader_col)];
+                const cursor: ?usize = if (cursor_on_row) screen.cursor.x else null;
+                if (circledRun(visible, cell_i, visual.bg == bg_rgba, cursor, sel_row_range)) |group| {
+                    var text: [glyph_mod.max_ligature_run_cells]u21 = undefined;
+                    for (text[0..group.count], 0..) |*cp, k| cp.* = visible[cell_i + k].codepoint();
+                    const span: u8 = @intCast(group.end - group.start);
+                    if (glyph_mod.generateCircledRun(self, glyph_cache, tex_cell_count, text[0..group.count], span, visual.style_kind)) |run| {
+                        for (scratch[group.start..group.end], 0..) |*dst, k| {
+                            dst.* = .{ .glyph_index = run.glyphs[k], .background = visual.bg, .foreground = visual.fg, .attrs = visual.attrs };
+                        }
+                        cell_i = group.end;
+                        col = @intCast(group.end);
+                        continue;
+                    }
+                }
             }
 
             if (self.common.font_ligatures and visual.shape_candidate) {

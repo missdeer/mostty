@@ -618,6 +618,46 @@ pub fn buildRenderingParams(factory: *win32.IDWriteFactory) *win32.IDWriteRender
     return params;
 }
 
+/// Scale both axes together. Left-aligned layouts already shrink to the cell
+/// width. Keep single cells vertically centered and wide text on its baseline.
+pub fn glyphTransform(
+    scale: f32,
+    width: f32,
+    height: f32,
+    centered: bool,
+    wide_layout: ?*win32.IDWriteTextLayout,
+) win32.D2D_MATRIX_3X2_F {
+    const x = if (centered) width / 2 else 0;
+    var y = height / 2;
+    if (!centered) {
+        if (wide_layout) |layout| {
+            var lm: [1]win32.DWRITE_LINE_METRICS = undefined;
+            var count: u32 = 0;
+            const hr = layout.GetLineMetrics(&lm, 1, &count);
+            if (hr < 0) com.fatalHr("GetLineMetrics", hr);
+            y = if (count >= 1) lm[0].baseline else 0;
+        }
+    }
+    return .{ .Anonymous = .{ .Anonymous1 = .{
+        .m11 = scale,
+        .m12 = 0,
+        .m21 = 0,
+        .m22 = scale,
+        .dx = x * (1.0 - scale),
+        .dy = y * (1.0 - scale),
+    } } };
+}
+
+test "oversized single-cell glyphs keep their aspect ratio and vertical center" {
+    const width = 11.0;
+    const height = 22.0;
+    const advance = 19.0;
+    const m = glyphTransform(width / advance, width, height, false, null).Anonymous.Anonymous1;
+    try std.testing.expectApproxEqAbs(@as(f32, width), advance * m.m11 + m.dx, 0.001);
+    try std.testing.expectEqual(m.m11, m.m22);
+    try std.testing.expectApproxEqAbs(@as(f32, height / 2), height / 2 * m.m22 + m.dy, 0.001);
+}
+
 pub fn applyFontFeatures(
     dwrite_factory: *win32.IDWriteFactory,
     layout: *win32.IDWriteTextLayout,
